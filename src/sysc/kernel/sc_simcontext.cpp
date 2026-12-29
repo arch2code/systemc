@@ -304,6 +304,7 @@ public:
 
 SC_API thread_local sc_curr_proc_info sc_tl_curr_proc_info;
 SC_API thread_local sc_process_b*     sc_tl_current_writer = 0;
+static thread_local bool              sc_tl_in_blood_worker = false;
 
 void
 sc_simcontext::init()
@@ -418,7 +419,7 @@ sc_simcontext::sc_simcontext() :
     m_object_manager(0), m_module_registry(0), m_port_registry(0),
     m_export_registry(0), m_prim_channel_registry(0),
     m_stage_cb_registry(0), m_stub_registry(0), m_name_gen(0),
-    m_process_table(0),
+    m_process_table(0), m_curr_proc_info(), m_current_writer(0),
     m_write_check(SC_SIGNAL_WRITE_CHECK_DEFAULT_), m_next_proc_id(-1),
     m_child_events(), m_child_objects(), m_delta_events(), m_timed_events(0),
     m_trace_files(), m_something_to_trace(false), m_runnable(0), m_collectable(0),
@@ -1071,15 +1072,23 @@ sc_simcontext::do_sc_stop_action()
 void
 sc_simcontext::mark_to_collect_process( sc_process_b* zombie )
 {
+    sc_scoped_lock lock( m_collectable_mutex );
     m_collectable->push_back( zombie );
 }
 
 void sc_simcontext::do_collect_processes()
 {
-    while( ! m_collectable->empty() )
+    while( true )
     {
-        sc_process_b* del_p = m_collectable->front();
-        m_collectable->pop_front();
+        sc_process_b* del_p = nullptr;
+        {
+            sc_scoped_lock lock( m_collectable_mutex );
+            if ( m_collectable->empty() ) {
+                break;
+            }
+            del_p = m_collectable->front();
+            m_collectable->pop_front();
+        }
         del_p->reference_decrement();
     }
 }
@@ -1333,6 +1342,10 @@ sc_simcontext::create_thread_process(
 sc_cor*
 sc_simcontext::next_cor()
 {
+    if ( sc_tl_in_blood_worker ) {
+        if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( nullptr );
+        return m_cor_pkg->get_main();
+    }
     if( m_error ) {
 	if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( nullptr );
 	return m_cor;
@@ -1549,6 +1562,23 @@ sc_simcontext::blood_run_thread( sc_thread_handle thread_h ) noexcept
     return m_error.load( std::memory_order_acquire ) ? 1 : 0;
 }
 
+int32_t
+sc_simcontext::blood_run_thread_worker( sc_thread_handle thread_h ) noexcept
+{
+    thread_h->set_next_runnable( nullptr );
+    if ( thread_h->m_cor_p == nullptr ) {
+        return 3; // skipped (no coroutine)
+    }
+    sc_tl_in_blood_worker = true;
+    set_curr_proc( static_cast<sc_process_b*>( thread_h ) );
+    if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( thread_h );
+    m_cor_pkg->yield( thread_h->m_cor_p );
+    if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( nullptr );
+    reset_curr_proc();
+    sc_tl_in_blood_worker = false;
+    return m_error.load( std::memory_order_acquire ) ? 1 : 0;
+}
+
 bool
 sc_simcontext::blood_run_update_phase( bool empty_eval_phase ) noexcept
 {
@@ -1613,6 +1643,12 @@ sc_simcontext::blood_delta_hook( uint32_t kind, uint64_t arg ) noexcept
         if ( m_paused.load( std::memory_order_acquire ) ) flags |= 8;
         return flags;
     }
+    case 5u: // HOOK_WAVE_BEGIN
+        if ( m_blood_bridge ) m_blood_bridge->begin_parallel_wave();
+        return 0;
+    case 6u: // HOOK_WAVE_END
+        if ( m_blood_bridge ) m_blood_bridge->end_parallel_wave();
+        return 0;
     default:
         return 0;
     }

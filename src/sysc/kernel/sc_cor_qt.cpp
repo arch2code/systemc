@@ -83,7 +83,7 @@ static std::size_t sc_pagesize()
 
 sc_cor_qt::~sc_cor_qt()
 {
-    if (SC_UNLIKELY_(this == m_pkg->get_main())) {
+    if (SC_UNLIKELY_(m_stack == nullptr)) {
         return; // don't delete main stack
     }
     if ( m_stack ) {
@@ -192,11 +192,24 @@ stack_alloc( void** buf, std::size_t* stack_size )
 
 sc_cor_pkg_qt::sc_cor_pkg_qt( sc_simcontext* simc )
   : sc_cor_pkg( simc )
-  , m_main_cor()
-  , m_curr_cor()
 {
-    m_main_cor.m_pkg = this;
-    m_curr_cor = &m_main_cor;
+    (void)get_tls_state();
+}
+
+sc_cor_pkg_qt::tls_state&
+sc_cor_pkg_qt::get_tls_state()
+{
+    thread_local tls_state st;
+    if (SC_UNLIKELY_(st.owner_pkg != this)) {
+        st.main_cor.m_pkg = this;
+        st.main_cor.m_stack = nullptr;
+        st.main_cor.m_stack_size = 0U;
+        st.main_cor.m_sp = nullptr;
+        st.main_cor.m_fake_stack = nullptr;
+        st.curr_cor = &st.main_cor;
+        st.owner_pkg = this;
+    }
+    return st;
 }
 
 
@@ -205,8 +218,9 @@ sc_cor_pkg_qt::sc_cor_pkg_qt( sc_simcontext* simc )
 sc_cor_qt*
 sc_cor_pkg_qt::set_current(sc_cor_qt* cor)
 {
-    sc_cor_qt* old_cor = m_curr_cor;
-    m_curr_cor = cor;
+    tls_state& st = get_tls_state();
+    sc_cor_qt* old_cor = st.curr_cor;
+    st.curr_cor = cor;
     return old_cor;
 }
 
@@ -306,7 +320,7 @@ sc_cor_pkg_qt::abort( sc_cor* next_cor )
 sc_cor*
 sc_cor_pkg_qt::get_main()
 {
-    return &m_main_cor;
+    return &get_tls_state().main_cor;
 }
 
 } // namespace sc_core

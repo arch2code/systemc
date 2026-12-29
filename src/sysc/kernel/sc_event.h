@@ -458,34 +458,8 @@ sc_event::notify_delayed( double v, sc_time_unit tu )
     notify_delayed( sc_time( v, tu, m_simc ) );
 }
 
-
-inline
-void
-sc_event::add_static( sc_method_handle method_h ) const
-{
-    m_methods_static.push_back( method_h );
-}
-
-inline
-void
-sc_event::add_static( sc_thread_handle thread_h ) const
-{
-    m_threads_static.push_back( thread_h );
-}
-
-inline
-void
-sc_event::add_dynamic( sc_method_handle method_h ) const
-{
-    m_methods_dynamic.push_back( method_h );
-}
-
-inline
-void
-sc_event::add_dynamic( sc_thread_handle thread_h ) const
-{
-    m_threads_dynamic.push_back( thread_h );
-}
+// add_static / add_dynamic are defined in sc_event.cpp with striped locking
+// so sizeof(sc_event) stays 100% binary-ABI-compatible with stock SystemC 3.0.3.
 
 
 // ----------------------------------------------------------------------------

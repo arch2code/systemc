@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -64,10 +65,9 @@ private:
     static std::size_t width_bucket(std::size_t n);
     static std::size_t dur_bucket(uint64_t ns);
 
+    std::mutex m_mutex;
     time_point_t m_sim_start;
     time_point_t m_phase_start;
-    time_point_t m_active_proc_start;
-    sc_process_b* m_active_thread = nullptr;
     bool m_reported = false;
 
     uint64_t m_total_deltas = 0;

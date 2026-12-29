@@ -383,6 +383,7 @@ private:
 
     int32_t blood_run_method( sc_method_handle method_h ) noexcept;
     int32_t blood_run_thread( sc_thread_handle thread_h ) noexcept;
+    int32_t blood_run_thread_worker( sc_thread_handle thread_h ) noexcept;
     bool    blood_run_update_phase( bool empty_eval_phase ) noexcept;
     int32_t blood_delta_hook( uint32_t kind, uint64_t arg ) noexcept;
 
@@ -411,6 +412,8 @@ private:
     sc_name_gen*                m_name_gen;
 
     sc_process_table*           m_process_table;
+    sc_curr_proc_info           m_curr_proc_info;  // ABI-preserving slot (live state in sc_tl_curr_proc_info)
+    sc_process_b*               m_current_writer;  // ABI-preserving slot (live state in sc_tl_current_writer)
     sc_signal_write_check       m_write_check;
     std::atomic<int>            m_next_proc_id;
 
@@ -443,7 +446,6 @@ private:
     bool                        m_elaboration_done;
     execution_phases            m_execution_phase;
     std::atomic<sc_report*>     m_error;
-    sc_host_mutex               m_error_mutex;
     bool                        m_in_simulator_control;   
     bool                        m_end_of_simulation_called;
     sc_status                   m_simulation_status;
@@ -459,6 +461,9 @@ private:
     int                         m_suspend;
     int                         m_unsuspendable;
 
+    // Blood scheduler & MT extensions (appended to preserve stock SystemC 3.0.3 field offsets)
+    sc_host_mutex               m_collectable_mutex;
+    sc_host_mutex               m_error_mutex;
     sc_blood_bridge*            m_blood_bridge;
     sc_sched_profiler*          m_sched_profiler;
 

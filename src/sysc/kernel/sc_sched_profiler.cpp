@@ -20,6 +20,9 @@ namespace {
 sc_sched_profiler* g_active_profiler = nullptr;
 bool g_atexit_registered = false;
 
+thread_local sc_process_b* tl_active_thread = nullptr;
+thread_local std::chrono::steady_clock::time_point tl_active_proc_start;
+
 void flush_active_profiler()
 {
     if (g_active_profiler != nullptr) {
@@ -37,7 +40,6 @@ bool sc_sched_profiler::env_enabled()
 sc_sched_profiler::sc_sched_profiler()
     : m_sim_start(clock_t::now())
     , m_phase_start(m_sim_start)
-    , m_active_proc_start(m_sim_start)
 {
     m_cur_delta_blocks.reserve(64);
     g_active_profiler = this;
@@ -105,6 +107,7 @@ std::size_t sc_sched_profiler::dur_bucket(uint64_t ns)
 
 void sc_sched_profiler::record_wakeup(sc_process_b* proc, uint64_t elapsed_ns, bool is_thread)
 {
+    std::lock_guard<std::mutex> lock(m_mutex);
     if (is_thread) {
         m_thread_wakeups++;
         m_thread_cpu_ns += elapsed_ns;
@@ -186,27 +189,27 @@ void sc_sched_profiler::on_timestep()
 
 void sc_sched_profiler::on_method_begin(sc_process_b*)
 {
-    m_active_proc_start = clock_t::now();
+    tl_active_proc_start = clock_t::now();
 }
 
 void sc_sched_profiler::on_method_end(sc_process_b* proc)
 {
     auto now = clock_t::now();
     uint64_t ns = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(now - m_active_proc_start).count());
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now - tl_active_proc_start).count());
     record_wakeup(proc, ns, /*is_thread=*/false);
 }
 
 void sc_sched_profiler::on_thread_switch(sc_process_b* next_thread)
 {
     auto now = clock_t::now();
-    if (m_active_thread != nullptr) {
+    if (tl_active_thread != nullptr) {
         uint64_t ns = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(now - m_active_proc_start).count());
-        record_wakeup(m_active_thread, ns, /*is_thread=*/true);
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now - tl_active_proc_start).count());
+        record_wakeup(tl_active_thread, ns, /*is_thread=*/true);
     }
-    m_active_thread = next_thread;
-    m_active_proc_start = now;
+    tl_active_thread = next_thread;
+    tl_active_proc_start = now;
 }
 
 void sc_sched_profiler::report_once()

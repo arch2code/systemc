@@ -26,6 +26,8 @@
  CHANGE LOG APPEARS AT THE END OF THE FILE
  *****************************************************************************/
 
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
@@ -41,6 +43,28 @@
 #include <sstream>
 
 namespace sc_core {
+
+namespace {
+struct alignas(64) padded_spinlock {
+    std::atomic_flag flag = ATOMIC_FLAG_INIT;
+};
+
+constexpr std::size_t EVENT_LOCK_STRIPES = 256;
+padded_spinlock g_event_locks[EVENT_LOCK_STRIPES];
+
+struct event_stripe_lock {
+    std::atomic_flag& f;
+    explicit event_stripe_lock(const void* ptr)
+        : f(g_event_locks[(reinterpret_cast<std::uintptr_t>(ptr) >> 6) & (EVENT_LOCK_STRIPES - 1)].flag)
+    {
+        while (f.test_and_set(std::memory_order_acquire)) {}
+    }
+    ~event_stripe_lock()
+    {
+        f.clear(std::memory_order_release);
+    }
+};
+} // namespace
 
 using std::malloc;
 using std::strrchr;
@@ -61,6 +85,7 @@ sc_event::basename() const
 void
 sc_event::cancel()
 {
+    event_stripe_lock lk( this );
     // cancel a delta or timed notification
     switch( m_notify_type ) {
     case DELTA: {
@@ -103,6 +128,7 @@ sc_event::notify()
 void
 sc_event::notify( const sc_time& t )
 {
+    event_stripe_lock lk( this );
     if( m_notify_type == DELTA ) {
         return;
     }
@@ -169,6 +195,7 @@ void
 sc_event::notify_delayed()
 {
     sc_warn_notify_delayed();
+    event_stripe_lock lk( this );
     if( m_notify_type != NONE ) {
         SC_REPORT_ERROR( SC_ID_NOTIFY_DELAYED_, 0 );
     }
@@ -181,6 +208,7 @@ void
 sc_event::notify_delayed( const sc_time& t )
 {
     sc_warn_notify_delayed();
+    event_stripe_lock lk( this );
     if( m_notify_type != NONE ) {
         SC_REPORT_ERROR( SC_ID_NOTIFY_DELAYED_, 0 );
     }
@@ -457,9 +485,38 @@ bool sc_event::triggered() const
     return m_trigger_stamp == m_simc->change_stamp();
 }
 
+void
+sc_event::add_static( sc_method_handle method_h ) const
+{
+    event_stripe_lock lk( this );
+    m_methods_static.push_back( method_h );
+}
+
+void
+sc_event::add_static( sc_thread_handle thread_h ) const
+{
+    event_stripe_lock lk( this );
+    m_threads_static.push_back( thread_h );
+}
+
+void
+sc_event::add_dynamic( sc_method_handle method_h ) const
+{
+    event_stripe_lock lk( this );
+    m_methods_dynamic.push_back( method_h );
+}
+
+void
+sc_event::add_dynamic( sc_thread_handle thread_h ) const
+{
+    event_stripe_lock lk( this );
+    m_threads_dynamic.push_back( thread_h );
+}
+
 bool
 sc_event::remove_static( sc_method_handle method_h_ ) const
 {
+    event_stripe_lock lk( this );
     int size;
     if ( ( size = m_methods_static.size() ) != 0 ) {
       sc_method_handle* l_methods_static = &m_methods_static[0];
@@ -477,6 +534,7 @@ sc_event::remove_static( sc_method_handle method_h_ ) const
 bool
 sc_event::remove_static( sc_thread_handle thread_h_ ) const
 {
+    event_stripe_lock lk( this );
     int size;
     if ( ( size = m_threads_static.size() ) != 0 ) {
       sc_thread_handle* l_threads_static = &m_threads_static[0];
@@ -494,6 +552,7 @@ sc_event::remove_static( sc_thread_handle thread_h_ ) const
 bool
 sc_event::remove_dynamic( sc_method_handle method_h_ ) const
 {
+    event_stripe_lock lk( this );
     int size;
     if ( ( size = m_methods_dynamic.size() ) != 0 ) {
       sc_method_handle* l_methods_dynamic = &m_methods_dynamic[0];
@@ -511,6 +570,7 @@ sc_event::remove_dynamic( sc_method_handle method_h_ ) const
 bool
 sc_event::remove_dynamic( sc_thread_handle thread_h_ ) const
 {
+    event_stripe_lock lk( this );
     int size;
     if ( ( size= m_threads_dynamic.size() ) != 0 ) {
       sc_thread_handle* l_threads_dynamic = &m_threads_dynamic[0];
@@ -532,7 +592,7 @@ sc_event::remove_dynamic( sc_thread_handle thread_h_ ) const
 //  Class for storing the time to notify a timed event.
 // ----------------------------------------------------------------------------
 
-// dedicated memory management; not MT-Safe
+// dedicated memory management; protected by spinlock for MT-safety
 
 union sc_event_timed_u
 {
@@ -543,10 +603,15 @@ union sc_event_timed_u
 static
 sc_event_timed_u* free_list = 0;
 
+static
+padded_spinlock g_event_timed_lock;
+
 void*
 sc_event_timed::allocate()
 {
     const int ALLOC_SIZE = 64;
+
+    while( g_event_timed_lock.flag.test_and_set( std::memory_order_acquire ) ) {}
 
     if( free_list == 0 ) {
         free_list = (sc_event_timed_u*) malloc( ALLOC_SIZE *
@@ -560,6 +625,7 @@ sc_event_timed::allocate()
 
     sc_event_timed_u* q = free_list;
     free_list = free_list->next;
+    g_event_timed_lock.flag.clear( std::memory_order_release );
     return q;
 }
 
@@ -568,8 +634,10 @@ sc_event_timed::deallocate( void* p )
 {
     if( p != 0 ) {
         sc_event_timed_u* q = reinterpret_cast<sc_event_timed_u*>( p );
+        while( g_event_timed_lock.flag.test_and_set( std::memory_order_acquire ) ) {}
         q->next = free_list;
         free_list = q;
+        g_event_timed_lock.flag.clear( std::memory_order_release );
     }
 }
 

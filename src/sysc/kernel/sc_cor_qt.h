@@ -101,15 +101,19 @@ public:
     // abort the current coroutine (and resume the next coroutine)
     virtual void abort( sc_cor* next_cor );
 
-    // get the main coroutine
+    // get the main coroutine (per-OS-thread for multithreaded workers)
     virtual sc_cor* get_main();
 
-    // set the current coroutine (internal helper)
-    inline sc_cor_qt* set_current( sc_cor_qt* );
+    // set the current coroutine (per-OS-thread internal helper)
+    sc_cor_qt* set_current( sc_cor_qt* );
 
 private:
-    sc_cor_qt  m_main_cor; // main coroutine
-    sc_cor_qt* m_curr_cor; // current coroutine
+    struct tls_state {
+        sc_cor_qt      main_cor;
+        sc_cor_qt*     curr_cor = nullptr;
+        sc_cor_pkg_qt* owner_pkg = nullptr;
+    };
+    tls_state& get_tls_state();
 
 private:
     // disabled

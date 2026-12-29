@@ -47,8 +47,10 @@ static const char* dont_use_envstring = "SYSTEMC_MEMPOOL_DONT_USE";
 static bool use_default_new = false;
 
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include "sysc/kernel/sc_cmnhdr.h"
 #include "sysc/utils/sc_mempool.h"
 
@@ -97,6 +99,7 @@ private:
     int total_alloc;
     int total_freed;
     int free_list_alloc;
+    std::atomic_flag m_lock = ATOMIC_FLAG_INIT;
 };
 
 sc_allocator::sc_allocator( int blksz, int cellsz )
@@ -115,12 +118,14 @@ sc_allocator::~sc_allocator()
 void*
 sc_allocator::allocate()
 {
+    while (m_lock.test_and_set(std::memory_order_acquire)) {}
     void* result = 0;
     total_alloc++;
     if (free_list != 0) {
         free_list_alloc++;
         result = free_list;
         free_list = free_list->next;
+        m_lock.clear(std::memory_order_release);
         return result;
     }
     else if (next_avail != 0) {
@@ -129,6 +134,7 @@ sc_allocator::allocate()
         // next_avail goes beyond the block
         if (next_avail >= block_list + block_size)
             next_avail = 0;
+        m_lock.clear(std::memory_order_release);
         return result;
     }
     else {  // (next_avail == 0)
@@ -139,6 +145,7 @@ sc_allocator::allocate()
         // Assume that the block will hold more than one cell ... why
         // wouldn't it?
         next_avail = ((char*) result) + cell_size;
+        m_lock.clear(std::memory_order_release);
         return result;
     }
 }
@@ -146,9 +153,11 @@ sc_allocator::allocate()
 void
 sc_allocator::release(void* p)
 {
+    while (m_lock.test_and_set(std::memory_order_acquire)) {}
     total_freed++;
     ((link*) p)->next = free_list;
     free_list = (link*) p;
+    m_lock.clear(std::memory_order_release);
 }
 
 void
@@ -271,21 +280,25 @@ sc_mempool_int::display_statistics()
 
 /****************************************************************************/
 
-void*
-sc_mempool::allocate(std::size_t sz)
+static std::once_flag the_mempool_once;
+
+static void init_the_mempool()
 {
-    if (use_default_new)
-        return ::operator new(sz);
-
-    if (the_mempool == 0) {
-        use_default_new = compute_use_default_new();
-        if (use_default_new)
-            return ::operator new(sz);
-
+    use_default_new = compute_use_default_new();
+    if (!use_default_new) {
         // Note that the_mempool is never freed.  This is going to cause
         // memory leaks when the program exits.
         the_mempool = new sc_mempool_int( 1984, sizeof(cell_sizes)/sizeof(cell_sizes[0]) - 1, 8 );
     }
+}
+
+void*
+sc_mempool::allocate(std::size_t sz)
+{
+    std::call_once(the_mempool_once, init_the_mempool);
+
+    if (use_default_new)
+        return ::operator new(sz);
 
     if (sz > (unsigned) the_mempool->max_size)
         return ::operator new(sz);

@@ -14,6 +14,7 @@
 
 #include <systemc.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -54,7 +55,9 @@ uint64_t compute_work(uint64_t seed, uint32_t iters, std::vector<uint64_t>& scra
 }
 
 // ----------------------------------------------------------------------------
-// Faithful rdy_vld-style channel (models arch2code rdy_vld_channel)
+// Thread-safe rdy_vld-style channel (models hardened arch2code rdy_vld_channel)
+// Snapshots m_read_buf inside update() so concurrent reader/writer wakeups
+// in the next delta cycle touch completely disjoint buffers (zero locks!).
 // ----------------------------------------------------------------------------
 template <typename T>
 class bench_rdy_vld_channel : public sc_core::sc_prim_channel
@@ -67,45 +70,44 @@ public:
 
     void write(const T& val)
     {
-        if (m_value_written) {
-            sc_core::wait(sc_core::SC_ZERO_TIME);
-        }
-        m_value_written = true;
         m_value = val;
-        m_valid = true;
+        m_valid.store(true, std::memory_order_release);
         request_update();
         sc_core::wait(m_sync_ev);
     }
 
     void read(T& out)
     {
-        m_ready = true;
+        m_ready.store(true, std::memory_order_release);
         request_update();
         sc_core::wait(m_sync_ev);
-        out = m_value;
-        m_value_written = false;
-        m_ready = false;
+        out = m_read_buf;
     }
 
 protected:
     void update() override
     {
-        if (m_ready && m_valid) {
-            m_valid = false;
+        if (m_ready.load(std::memory_order_acquire) &&
+            m_valid.load(std::memory_order_acquire)) {
+            m_read_buf = m_value;
+            m_valid.store(false, std::memory_order_relaxed);
+            m_ready.store(false, std::memory_order_relaxed);
             m_sync_ev.notify(sc_core::SC_ZERO_TIME);
         }
     }
 
 private:
     T m_value{};
+    T m_read_buf{};
     sc_core::sc_event m_sync_ev;
-    bool m_ready = false;
-    bool m_valid = false;
-    bool m_value_written = false;
+    std::atomic<bool> m_ready{false};
+    std::atomic<bool> m_valid{false};
 };
 
 // ----------------------------------------------------------------------------
-// Faithful push_ack-style channel (models arch2code push_ack_channel)
+// Thread-safe push_ack-style channel (models hardened arch2code push_ack_channel)
+// Release-acquire atomic m_active + unconditional delta notify guarantees
+// zero lost wakeups and zero data races between concurrent producer/consumer.
 // ----------------------------------------------------------------------------
 template <typename T>
 class bench_push_ack_channel : public sc_core::sc_prim_channel
@@ -120,26 +122,22 @@ public:
     void push(const T& val)
     {
         m_value = val;
-        m_active = true;
-        if (m_waiting) {
-            m_push_ev.notify(sc_core::SC_ZERO_TIME);
-        }
+        m_active.store(true, std::memory_order_release);
+        m_push_ev.notify(sc_core::SC_ZERO_TIME);
         sc_core::wait(m_ack_ev);
     }
 
     void push_receive(T& out)
     {
-        m_waiting = true;
-        while (!m_active) {
+        while (!m_active.load(std::memory_order_acquire)) {
             sc_core::wait(m_push_ev);
         }
         out = m_value;
-        m_waiting = false;
     }
 
     void ack()
     {
-        m_active = false;
+        m_active.store(false, std::memory_order_release);
         m_ack_ev.notify(sc_core::SC_ZERO_TIME);
     }
 
@@ -147,8 +145,7 @@ private:
     T m_value{};
     sc_core::sc_event m_push_ev;
     sc_core::sc_event m_ack_ev;
-    bool m_active = false;
-    bool m_waiting = false;
+    std::atomic<bool> m_active{false};
 };
 
 // ----------------------------------------------------------------------------
