@@ -31,6 +31,7 @@
 #ifndef SC_PROCESS_H_INCLUDED_
 #define SC_PROCESS_H_INCLUDED_
 
+#include <atomic>
 #include "sysc/kernel/sc_constants.h"
 #include "sysc/kernel/sc_object.h"
 #include "sysc/kernel/sc_kernel_ids.h"
@@ -377,7 +378,7 @@ class SC_API sc_process_b : public sc_object_host {
     bool                         m_is_thread;       // true if this is thread.
     sc_report*                   m_last_report_p;   // last report this process.
     sc_curr_proc_kind            m_process_kind;    // type of process.
-    int                          m_references_n;    // outstanding handles.
+    std::atomic<int>             m_references_n;    // outstanding handles.
     std::vector<sc_reset*>       m_resets;          // resets for process.
     sc_event*                    m_reset_event_p;   // reset event.
     sc_event*                    m_resume_event_p;  // resume event.
@@ -401,7 +402,7 @@ class SC_API sc_process_b : public sc_object_host {
                                                     // requesting global suspension.
 
   protected:
-    static sc_process_b* m_last_created_process_p; // Last process created.
+    static thread_local sc_process_b* m_last_created_process_p; // Last process created.
 };
 
 
@@ -566,8 +567,7 @@ inline sc_curr_proc_kind sc_process_b::proc_kind() const
 //------------------------------------------------------------------------------
 inline void sc_process_b::reference_decrement()
 {
-    m_references_n--;
-    if ( m_references_n == 0 ) delete_process();
+    if ( m_references_n.fetch_sub( 1, std::memory_order_acq_rel ) == 1 ) delete_process();
 }
 
 
@@ -579,8 +579,9 @@ inline void sc_process_b::reference_decrement()
 //------------------------------------------------------------------------------
 inline void sc_process_b::reference_increment()
 {
-    sc_assert(m_references_n != 0);
-    m_references_n++;
+    int prev = m_references_n.fetch_add( 1, std::memory_order_relaxed );
+    sc_assert( prev != 0 );
+    (void)prev;
 }
 
 //------------------------------------------------------------------------------

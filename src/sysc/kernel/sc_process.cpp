@@ -53,7 +53,7 @@ sc_event&               sc_process_handle::non_event() { return sc_get_curr_simc
 
 // Last process that was created:
 
-sc_process_b* sc_process_b::m_last_created_process_p = 0;
+thread_local sc_process_b* sc_process_b::m_last_created_process_p = 0;
 
 //------------------------------------------------------------------------------
 //"sc_process_b::add_static_event"
@@ -170,7 +170,7 @@ void sc_process_b::disconnect_process()
 //------------------------------------------------------------------------------
 void sc_process_b::delete_process()
 {
-    sc_assert( m_references_n == 0 );
+    sc_assert( m_references_n.load(std::memory_order_acquire) == 0 );
 
     // Immediate deletion:
 
@@ -184,7 +184,7 @@ void sc_process_b::delete_process()
 
     else
     {
-        m_references_n = 1;
+        m_references_n.store( 1, std::memory_order_relaxed );
         detach();
         simcontext()->mark_to_collect_process( this );
     }

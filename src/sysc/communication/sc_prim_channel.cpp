@@ -336,11 +336,10 @@ sc_prim_channel_registry::perform_update()
 
     // Update the values for the primitive channels in the simulator's list.
 
-    now_p = m_update_list_p;
-    m_update_list_p = m_update_list_end;
+    now_p = m_update_list_p.exchange( m_update_list_end, std::memory_order_acq_rel );
     for ( ; now_p != m_update_list_end; now_p = next_p )
     {
-	next_p = now_p->m_update_next_p;
+	next_p = now_p->m_update_next_p.load( std::memory_order_relaxed );
 	now_p->perform_update();
     }
 }

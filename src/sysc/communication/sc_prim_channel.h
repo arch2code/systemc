@@ -29,6 +29,7 @@
 #ifndef SC_PRIM_CHANNEL_H
 #define SC_PRIM_CHANNEL_H
 
+#include <atomic>
 #include "sysc/kernel/sc_object.h"
 #include "sysc/kernel/sc_wait.h"
 #include "sysc/kernel/sc_wait_cthread.h"
@@ -52,7 +53,7 @@ public:
         { return "sc_prim_channel"; }
 
     inline bool update_requested() 
-	{ return m_update_next_p != NULL; }
+	{ return m_update_next_p.load(std::memory_order_acquire) != NULL; }
 
     // request the update method to be executed during the update phase
     inline void request_update();
@@ -214,8 +215,8 @@ private:
 
 private:
 
-    sc_prim_channel_registry* m_registry;          // Update list manager.
-    sc_prim_channel*          m_update_next_p;     // Next entry in update list.
+    sc_prim_channel_registry*      m_registry;          // Update list manager.
+    std::atomic<sc_prim_channel*>  m_update_next_p;     // Next entry in update list.
 };
 
 
@@ -244,7 +245,7 @@ public:
 
     bool pending_updates() const
     { 
-        return m_update_list_p != m_update_list_end || pending_async_updates();
+        return m_update_list_p.load(std::memory_order_acquire) != m_update_list_end || pending_async_updates();
     }   
 
     bool pending_async_updates() const;
@@ -299,7 +300,7 @@ private:
     std::vector<sc_prim_channel*> m_prim_channel_vec;    // existing channels.
     sc_simcontext*                m_simc;                // simulator context.
     sc_prim_channel*              m_update_list_end;     // update list terminator.
-    sc_prim_channel*              m_update_list_p;       // internal updates.
+    std::atomic<sc_prim_channel*> m_update_list_p;       // internal updates.
 };
 
 
@@ -316,8 +317,18 @@ inline
 void
 sc_prim_channel_registry::request_update( sc_prim_channel& prim_channel_ )
 {
-    prim_channel_.m_update_next_p = m_update_list_p;
-    m_update_list_p = &prim_channel_;
+    sc_prim_channel* expected = nullptr;
+    if ( !prim_channel_.m_update_next_p.compare_exchange_strong(
+            expected, m_update_list_end,
+            std::memory_order_acq_rel, std::memory_order_relaxed) ) {
+        return;
+    }
+    sc_prim_channel* head = m_update_list_p.load(std::memory_order_relaxed);
+    do {
+        prim_channel_.m_update_next_p.store(head, std::memory_order_relaxed);
+    } while ( !m_update_list_p.compare_exchange_weak(
+                  head, &prim_channel_,
+                  std::memory_order_release, std::memory_order_relaxed) );
 }
 
 // ----------------------------------------------------------------------------
@@ -332,7 +343,7 @@ inline
 void
 sc_prim_channel::request_update()
 {
-    if( ! m_update_next_p ) {
+    if( m_update_next_p.load(std::memory_order_acquire) == nullptr ) {
 	m_registry->request_update( *this );
     }
 }
@@ -369,7 +380,7 @@ void
 sc_prim_channel::perform_update()
 {
     update();
-    m_update_next_p = 0;
+    m_update_next_p.store( nullptr, std::memory_order_release );
 }
 
 

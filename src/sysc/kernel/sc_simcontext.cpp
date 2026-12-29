@@ -302,6 +302,9 @@ public:
 //  The simulation context.
 // ----------------------------------------------------------------------------
 
+SC_API thread_local sc_curr_proc_info sc_tl_curr_proc_info;
+SC_API thread_local sc_process_b*     sc_tl_current_writer = 0;
+
 void
 sc_simcontext::init()
 {
@@ -317,7 +320,7 @@ sc_simcontext::init()
     m_stub_registry = new sc_stub_registry( *this );
     m_name_gen = new sc_name_gen;
     m_process_table = new sc_process_table;
-    m_current_writer = 0;
+    sc_tl_current_writer = 0;
 
 
     // CHECK FOR ENVIRONMENT VARIABLES THAT MODIFY SIMULATOR EXECUTION:
@@ -383,7 +386,7 @@ sc_simcontext::clean()
 
     delete m_stub_registry;
     delete m_method_invoker_p;
-    delete m_error;
+    delete m_error.exchange(nullptr, std::memory_order_acq_rel);
     delete m_cor_pkg;
     delete m_time_params;
     delete m_collectable;
@@ -415,7 +418,7 @@ sc_simcontext::sc_simcontext() :
     m_object_manager(0), m_module_registry(0), m_port_registry(0),
     m_export_registry(0), m_prim_channel_registry(0),
     m_stage_cb_registry(0), m_stub_registry(0), m_name_gen(0),
-    m_process_table(0), m_curr_proc_info(), m_current_writer(0),
+    m_process_table(0),
     m_write_check(SC_SIGNAL_WRITE_CHECK_DEFAULT_), m_next_proc_id(-1),
     m_child_events(), m_child_objects(), m_delta_events(), m_timed_events(0),
     m_trace_files(), m_something_to_trace(false), m_runnable(0), m_collectable(0),
@@ -664,7 +667,7 @@ sc_simcontext::crunch( bool once )
 out:
     this->reset_curr_proc();
     do_collect_processes();
-    if( m_error ) throw *m_error; // re-throw propagated error
+    if( sc_report* err_p = m_error.load(std::memory_order_acquire) ) throw *err_p; // re-throw propagated error
 }
 
 inline
@@ -1490,7 +1493,7 @@ sc_simcontext::preempt_with( sc_method_handle method_h )
 
     else if ( active_method_h != NULL )
     {
-	caller_info = m_curr_proc_info;
+	caller_info = sc_tl_curr_proc_info;
         DEBUG_MSG( DEBUG_NAME, method_h,
 	           "preempting active method with method" );
 	sc_get_curr_simcontext()->set_curr_proc( (sc_process_b*)method_h );
@@ -1516,12 +1519,14 @@ sc_simcontext::preempt_with( sc_method_handle method_h )
 
     else
     {
-	caller_info = m_curr_proc_info;
+	caller_info = sc_tl_curr_proc_info;
         DEBUG_MSG( DEBUG_NAME, method_h,
 	           "preempting no active process with method" );
 	sc_get_curr_simcontext()->set_curr_proc( (sc_process_b*)method_h );
 	method_h->run_process();
-	m_curr_proc_info = caller_info;
+	sc_tl_curr_proc_info = caller_info;
+	sc_tl_current_writer =
+	  (m_write_check != SC_SIGNAL_WRITE_CHECK_DISABLE_) ? caller_info.process_handle : 0;
     }
 }
 

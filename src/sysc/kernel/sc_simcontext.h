@@ -38,6 +38,7 @@
 #include "sysc/utils/sc_hash.h"
 #include "sysc/utils/sc_pq.h"
 
+#include <atomic>
 #include "sysc/communication/sc_host_mutex.h"
 
 #if defined(_MSC_VER) && !defined(SC_WIN_DLL_WARN)
@@ -93,6 +94,10 @@ struct SC_API sc_curr_proc_info
 };
 
 typedef const sc_curr_proc_info* sc_curr_proc_handle;
+
+// Per-OS-thread active process context for multithreaded scheduler execution.
+extern SC_API thread_local sc_curr_proc_info sc_tl_curr_proc_info;
+extern SC_API thread_local sc_process_b*     sc_tl_current_writer;
 
 enum sc_stop_mode {          // sc_stop modes:
     SC_STOP_FINISH_DELTA,
@@ -400,10 +405,8 @@ private:
     sc_name_gen*                m_name_gen;
 
     sc_process_table*           m_process_table;
-    sc_curr_proc_info           m_curr_proc_info;
-    sc_process_b*               m_current_writer;
     sc_signal_write_check       m_write_check;
-    int                         m_next_proc_id;
+    std::atomic<int>            m_next_proc_id;
 
     std::vector<sc_thread_handle> m_active_invokers;
 
@@ -428,12 +431,13 @@ private:
     sc_dt::uint64               m_change_stamp; // "time" change occurred.
     sc_dt::uint64               m_delta_count;
     sc_dt::uint64               m_initial_delta_count_at_current_time;
-    bool                        m_forced_stop;
-    bool                        m_paused;
+    std::atomic<bool>           m_forced_stop;
+    std::atomic<bool>           m_paused;
     bool                        m_ready_to_simulate;
     bool                        m_elaboration_done;
     execution_phases            m_execution_phase;
-    sc_report*                  m_error;
+    std::atomic<sc_report*>     m_error;
+    sc_host_mutex               m_error_mutex;
     bool                        m_in_simulator_control;   
     bool                        m_end_of_simulation_called;
     sc_status                   m_simulation_status;
@@ -533,10 +537,10 @@ inline
 int
 sc_simcontext::sim_status() const
 {
-    if( m_error ) {
+    if( m_error.load(std::memory_order_acquire) ) {
         return SC_SIM_ERROR;
     }
-    if( m_forced_stop ) {
+    if( m_forced_stop.load(std::memory_order_acquire) ) {
         return SC_SIM_USER_STOP;
     }
     return SC_SIM_OK;
@@ -596,7 +600,7 @@ inline
 sc_curr_proc_handle
 sc_simcontext::get_curr_proc_info()
 {
-    return &m_curr_proc_info;
+    return &sc_tl_curr_proc_info;
 }
 
 
@@ -604,7 +608,7 @@ inline
 int
 sc_simcontext::next_proc_id()
 {
-    return ( ++ m_next_proc_id );
+    return m_next_proc_id.fetch_add( 1, std::memory_order_relaxed ) + 1;
 }
 
 inline
@@ -661,8 +665,9 @@ inline
 void
 sc_simcontext::set_error( sc_report* err )
 {
-    delete m_error;
-    m_error = err;
+    sc_scoped_lock lock( m_error_mutex );
+    sc_report* prev = m_error.exchange( err, std::memory_order_acq_rel );
+    delete prev;
 }
 
 
@@ -670,7 +675,7 @@ inline
 bool
 sc_simcontext::get_error()
 {
-    return m_error != NULL;
+    return m_error.load(std::memory_order_acquire) != NULL;
 }
 
 inline
@@ -693,7 +698,7 @@ sc_simcontext::add_timed_event( sc_event_timed* et )
 inline sc_process_b*
 sc_simcontext::get_current_writer() const
 {
-    return m_current_writer;
+    return sc_tl_current_writer;
 }
 
 inline void sc_simcontext::set_simulation_status(sc_status status)
@@ -806,12 +811,11 @@ sc_dt::uint64 sc_delta_count_at_current_time()
 inline 
 bool sc_is_running( const sc_simcontext* simc_p = sc_get_curr_simcontext() )
 {
-    static bool stop_assert_issued = false;
+    static std::atomic<bool> stop_assert_issued{false};
     bool lrm_assert_condition_section_4_6_7_sc_is_running = ( ( sc_get_status() & (SC_RUNNING | SC_PAUSED | SC_SUSPENDED) ) != 0 );
-    if ( ( !stop_assert_issued ) &&
-         ( simc_p->m_ready_to_simulate != lrm_assert_condition_section_4_6_7_sc_is_running )
+    if ( ( simc_p->m_ready_to_simulate != lrm_assert_condition_section_4_6_7_sc_is_running ) &&
+         !stop_assert_issued.exchange(true, std::memory_order_relaxed)
        ) {
-        stop_assert_issued = true;  // This must be before the sc_assert!!!
         sc_assert( simc_p->m_ready_to_simulate == lrm_assert_condition_section_4_6_7_sc_is_running );
     }
     return simc_p->m_ready_to_simulate;
@@ -821,7 +825,7 @@ SC_API bool sc_is_unwinding();
 
 inline void sc_pause()
 {
-    sc_get_curr_simcontext()->m_paused = true;
+    sc_get_curr_simcontext()->m_paused.store(true, std::memory_order_release);
 }
 
 // Return indication if there are more processes to execute in this delta phase

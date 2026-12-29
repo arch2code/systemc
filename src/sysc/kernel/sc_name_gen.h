@@ -31,6 +31,7 @@
 #define SC_NAME_GEN
 
 #include <string>
+#include "sysc/communication/sc_host_mutex.h"
 #include "sysc/utils/sc_hash.h"
 
 namespace sc_core{
@@ -54,7 +55,7 @@ public:
 private:
 
     sc_strhash<int*> m_unique_name_map;
-    std::string      m_unique_name;
+    sc_host_mutex    m_mutex;
 
 private:
 

@@ -40,7 +40,7 @@ namespace sc_core {
 //  Unique name generator class.
 // ----------------------------------------------------------------------------
 
-sc_name_gen::sc_name_gen() : m_unique_name_map(), m_unique_name()
+sc_name_gen::sc_name_gen() : m_unique_name_map(), m_mutex()
 {}
 
 sc_name_gen::~sc_name_gen()
@@ -62,23 +62,25 @@ sc_name_gen::gen_unique_name( const char* basename_, bool preserve_first )
         SC_REPORT_ERROR( SC_ID_GEN_UNIQUE_NAME_, 0 );
         basename_ = "unnamed"; // usually not reached
     }
+    thread_local std::string tl_unique_name;
+    sc_scoped_lock lock( m_mutex );
     int* c = m_unique_name_map[basename_];
     if( c == 0 ) {
         c = new int( 0 );
         m_unique_name_map.insert( const_cast<char*>( basename_ ), c );
         if (preserve_first) {
-            m_unique_name = basename_;
+            tl_unique_name = basename_;
         } else {
             std::stringstream sstr;
             sstr << basename_ << "_" << *c;
-            sstr.str().swap( m_unique_name );
+            sstr.str().swap( tl_unique_name );
         }
     } else {
         std::stringstream sstr;
         sstr << basename_ << "_" << ++ (*c);
-        sstr.str().swap( m_unique_name );
+        sstr.str().swap( tl_unique_name );
     }
-    return m_unique_name.c_str();
+    return tl_unique_name.c_str();
 }
 
 } // namespace sc_core

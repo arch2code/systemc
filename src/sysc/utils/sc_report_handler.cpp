@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 
 #include "sysc/kernel/sc_process.h"
 #include "sysc/kernel/sc_simcontext_int.h"
@@ -324,6 +325,14 @@ sc_actions sc_report_handler::execute(sc_msg_def* md, sc_severity severity_)
     return actions;
 }
 
+namespace {
+std::recursive_mutex& sc_report_mutex()
+{
+    static std::recursive_mutex mtx;
+    return mtx;
+}
+} // namespace
+
 void sc_report_handler::report( sc_severity severity_, 
                                 const char* msg_type_, 
 				const char* msg_, 
@@ -331,6 +340,7 @@ void sc_report_handler::report( sc_severity severity_,
 				const char* file_, 
 				int line_ )
 {
+    std::lock_guard<std::recursive_mutex> lock( sc_report_mutex() );
     sc_msg_def * md = mdlookup(msg_type_);
 
     // If the severity of the report is SC_INFO and the specified verbosity 
@@ -359,6 +369,7 @@ void sc_report_handler::report(sc_severity severity_,
 			       const char * file_,
 			       int line_)
 {
+    std::lock_guard<std::recursive_mutex> lock( sc_report_mutex() );
     sc_msg_def * md = mdlookup(msg_type_);
 
     // If the severity of the report is SC_INFO and the maximum verbosity
