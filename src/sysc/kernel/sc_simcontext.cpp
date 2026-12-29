@@ -304,7 +304,29 @@ public:
 
 SC_API thread_local sc_curr_proc_info sc_tl_curr_proc_info;
 SC_API thread_local sc_process_b*     sc_tl_current_writer = 0;
+SC_API std::atomic<bool>              g_sc_mt_wave_active{false};
 static thread_local bool              sc_tl_in_blood_worker = false;
+
+// Pure POD TLS struct (zero TLS init/dtor guards under -ftls-model=initial-exec)
+struct blood_cor_batch_state
+{
+    uint64_t*   procs;
+    std::size_t idx;
+    std::size_t len;
+    uint32_t    prio_count;
+    uint32_t    next_count;
+    bool        active;
+    bool        is_mt;
+    bool        has_methods;
+};
+#if defined(__GNUC__) || defined(__clang__)
+static __thread blood_cor_batch_state sc_tl_cor_batch = { nullptr, 0, 0, 0, 0, false, false, false };
+#else
+static thread_local blood_cor_batch_state sc_tl_cor_batch = { nullptr, 0, 0, 0, 0, false, false, false };
+#endif
+static thread_local std::vector<sc_thread_handle> sc_tl_cor_priority;
+static thread_local std::vector<uint64_t>         sc_tl_cor_next_wave;
+static thread_local std::vector<uint64_t>         sc_tl_cor_owned_wave;
 
 void
 sc_simcontext::init()
@@ -366,12 +388,15 @@ sc_simcontext::init()
     m_stage = (sc_stage)(0);
     m_suspend = 0;
     m_unsuspendable = 0;
+    auto* ext_p = new sc_simcontext_ext();
+    m_current_writer = reinterpret_cast<sc_process_b*>( ext_p );
 #ifdef SC_ENABLE_BLOOD_SCHEDULER
-    m_blood_bridge = new sc_blood_bridge(this);
+    m_curr_proc_info.process_handle = reinterpret_cast<sc_process_b*>( new sc_blood_bridge(this) );
 #else
-    m_blood_bridge = nullptr;
+    m_curr_proc_info.process_handle = nullptr;
 #endif
-    m_sched_profiler = sc_sched_profiler::env_enabled() ? new sc_sched_profiler() : nullptr;
+    ext_p->sched_profiler = sc_sched_profiler::env_enabled() ? new sc_sched_profiler() : nullptr;
+    ext_p->has_collectables.store(false, std::memory_order_relaxed);
 }
 
 void
@@ -380,10 +405,12 @@ sc_simcontext::clean()
     // remove remaining zombie processes
     do_collect_processes();
 
-    delete m_sched_profiler;
-    m_sched_profiler = nullptr;
-    delete m_blood_bridge;
-    m_blood_bridge = nullptr;
+    if ( auto* ext_p = ext() ) {
+        delete ext_p->sched_profiler;
+        ext_p->sched_profiler = nullptr;
+    }
+    delete blood_bridge();
+    m_curr_proc_info.process_handle = nullptr;
 
     delete m_stub_registry;
     delete m_method_invoker_p;
@@ -402,6 +429,9 @@ sc_simcontext::clean()
     delete m_port_registry;
     delete m_module_registry;
     delete m_object_manager;
+
+    delete ext();
+    m_current_writer = nullptr;
 
     m_delta_events.clear();
     m_child_objects.clear();
@@ -431,8 +461,7 @@ sc_simcontext::sc_simcontext() :
     m_in_simulator_control(false), m_end_of_simulation_called(false),
     m_simulation_status(SC_ELABORATION), m_start_of_simulation_called(false),
     m_cor_pkg(0), m_cor(0), m_reset_finder_q(0),
-    m_suspend(0), m_unsuspendable(0),
-    m_blood_bridge(nullptr), m_sched_profiler(nullptr)
+    m_suspend(0), m_unsuspendable(0)
 {
     init();
 }
@@ -516,8 +545,8 @@ inline void
 sc_simcontext::crunch( bool once )
 {
 #ifdef SC_ENABLE_BLOOD_SCHEDULER
-    if ( m_blood_bridge ) {
-        m_blood_bridge->crunch( once );
+    if ( blood_bridge() ) {
+        blood_bridge()->crunch( once );
         this->reset_curr_proc();
         do_collect_processes();
         if( sc_report* err_p = m_error.load(std::memory_order_acquire) ) throw *err_p;
@@ -533,9 +562,9 @@ sc_simcontext::crunch( bool once )
 
 	// EVALUATE PHASE
 
-	if ( m_sched_profiler ) {
-	    m_sched_profiler->on_delta_begin();
-	    m_sched_profiler->on_eval_begin();
+	if ( sched_profiler() ) {
+	    sched_profiler()->on_delta_begin();
+	    sched_profiler()->on_eval_begin();
 	}
 	m_execution_phase = phase_evaluate;
 	bool empty_eval_phase = true;
@@ -548,9 +577,9 @@ sc_simcontext::crunch( bool once )
 	    sc_method_handle method_h = pop_runnable_method();
 	    while( method_h != 0 ) {
 		empty_eval_phase = false;
-		if ( m_sched_profiler ) m_sched_profiler->on_method_begin( method_h );
+		if ( sched_profiler() ) sched_profiler()->on_method_begin( method_h );
 		bool method_ok = method_h->run_process();
-		if ( m_sched_profiler ) m_sched_profiler->on_method_end( method_h );
+		if ( sched_profiler() ) sched_profiler()->on_method_end( method_h );
 		if ( !method_ok )
 		{
 		    goto out;
@@ -569,9 +598,9 @@ sc_simcontext::crunch( bool once )
 
 	    if( thread_h != 0 ) {
 	        empty_eval_phase = false;
-		if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( thread_h );
+		if ( sched_profiler() ) sched_profiler()->on_thread_switch( thread_h );
 		m_cor_pkg->yield( thread_h->m_cor_p );
-		if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( nullptr );
+		if ( sched_profiler() ) sched_profiler()->on_thread_switch( nullptr );
 	    }
 	    if( m_error ) {
 		goto out;
@@ -588,7 +617,7 @@ sc_simcontext::crunch( bool once )
 		break;
 	    }
 	}
-	if ( m_sched_profiler ) m_sched_profiler->on_eval_end();
+	if ( sched_profiler() ) sched_profiler()->on_eval_end();
 
         // remove finally dead zombies:
         do_collect_processes();
@@ -598,7 +627,7 @@ sc_simcontext::crunch( bool once )
 	// The change stamp must be updated first so that event_occurred()
 	// will work.
 
-	if ( m_sched_profiler ) m_sched_profiler->on_update_begin();
+	if ( sched_profiler() ) sched_profiler()->on_update_begin();
 	m_execution_phase = phase_update;
 	if ( !empty_eval_phase )
 	{
@@ -606,7 +635,7 @@ sc_simcontext::crunch( bool once )
 	}
 	m_prim_channel_registry->perform_update();
 	SC_DO_STAGE_CALLBACK_(update_done); // SC_POST_UPDATE
-	if ( m_sched_profiler ) m_sched_profiler->on_update_end();
+	if ( sched_profiler() ) sched_profiler()->on_update_end();
 	m_execution_phase = phase_notify;
 
 #if SC_SIMCONTEXT_TRACING_
@@ -639,7 +668,7 @@ sc_simcontext::crunch( bool once )
 	// subsequent execution.
 
         int size = m_delta_events.size();
-	if ( m_sched_profiler ) m_sched_profiler->on_notify_begin( static_cast<std::size_t>(size) );
+	if ( sched_profiler() ) sched_profiler()->on_notify_begin( static_cast<std::size_t>(size) );
 	if ( size != 0 )
 	{
 	    sc_event** l_events = &m_delta_events[0];
@@ -649,9 +678,9 @@ sc_simcontext::crunch( bool once )
 	    } while( -- i >= 0 );
 	    m_delta_events.clear();
 	}
-	if ( m_sched_profiler ) {
-	    m_sched_profiler->on_notify_end();
-	    m_sched_profiler->on_delta_end( empty_eval_phase );
+	if ( sched_profiler() ) {
+	    sched_profiler()->on_notify_end();
+	    sched_profiler()->on_delta_end( empty_eval_phase );
 	}
 
 	if ( !empty_eval_phase )
@@ -791,8 +820,8 @@ sc_simcontext::prepare_to_simulate()
     set_simulation_status(SC_RUNNING);
     m_ready_to_simulate = true;
 #ifdef SC_ENABLE_BLOOD_SCHEDULER
-    if ( m_blood_bridge ) {
-        m_blood_bridge->clear_runnables();
+    if ( blood_bridge() ) {
+        blood_bridge()->clear_runnables();
     } else
 #endif
     m_runnable->init();
@@ -860,8 +889,8 @@ sc_simcontext::prepare_to_simulate()
     // process delta notifications
 
 #ifdef SC_ENABLE_BLOOD_SCHEDULER
-    if ( m_blood_bridge ) {
-        m_blood_bridge->drain_delta_events();
+    if ( blood_bridge() ) {
+        blood_bridge()->drain_delta_events();
     } else
 #endif
     if( ( size = m_delta_events.size() ) != 0 ) {
@@ -878,7 +907,7 @@ void
 sc_simcontext::initial_crunch( bool no_crunch )
 {
 #ifdef SC_ENABLE_BLOOD_SCHEDULER
-    bool runnable_empty = m_blood_bridge ? m_blood_bridge->runnable_is_empty()
+    bool runnable_empty = blood_bridge() ? blood_bridge()->runnable_is_empty()
                                          : m_runnable->is_empty();
 #else
     bool runnable_empty = m_runnable->is_empty();
@@ -972,6 +1001,26 @@ sc_simcontext::simulate( const sc_time& duration )
 
     // NON-ZERO DURATION: EXECUTE UP TO THAT TIME, OR UNTIL EVENT STARVATION:
 
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    if ( blood_bridge() ) {
+        blood_bridge()->simulate( until_t );
+        this->reset_curr_proc();
+        do_collect_processes();
+        if ( sc_report* err_p = m_error.load(std::memory_order_acquire) ) {
+            throw *err_p;
+        }
+        if ( m_forced_stop ) {
+            do_sc_stop_action();
+            return;
+        }
+        if ( m_paused ) {
+            SC_DO_STAGE_CALLBACK_(simulation_paused); // SC_PRE_PAUSE
+            goto exit_pause; // return explicit pause
+        }
+        goto exit_pause;
+    }
+#endif
+
     do {
 
 	crunch();
@@ -1009,8 +1058,10 @@ sc_simcontext::simulate( const sc_time& duration )
 	    // PROCESS TIMED NOTIFICATIONS AT THE CURRENT TIME
 
 #ifdef SC_ENABLE_BLOOD_SCHEDULER
-	    if ( m_blood_bridge ) {
-		m_blood_bridge->trigger_timed_events_at( t );
+	    if ( blood_bridge() ) {
+		if ( blood_bridge()->trigger_timed_events_at( t ) ) {
+		    break;
+		}
 	    } else
 #endif
 	    do {
@@ -1024,7 +1075,7 @@ sc_simcontext::simulate( const sc_time& duration )
 		     m_timed_events->top()->notify_time() == t );
 
 #ifdef SC_ENABLE_BLOOD_SCHEDULER
-	} while( m_blood_bridge ? m_blood_bridge->runnable_is_empty() : m_runnable->is_empty() );
+	} while( blood_bridge() ? blood_bridge()->runnable_is_empty() : m_runnable->is_empty() );
 #else
 	} while( m_runnable->is_empty() );
 #endif
@@ -1054,7 +1105,7 @@ sc_simcontext::do_timestep(const sc_time& t)
     m_curr_time = t;
     m_change_stamp++;
     m_initial_delta_count_at_current_time = m_delta_count;
-    if ( m_sched_profiler ) m_sched_profiler->on_timestep();
+    if ( sched_profiler() ) sched_profiler()->on_timestep();
 }
 
 void
@@ -1072,18 +1123,25 @@ sc_simcontext::do_sc_stop_action()
 void
 sc_simcontext::mark_to_collect_process( sc_process_b* zombie )
 {
-    sc_scoped_lock lock( m_collectable_mutex );
+    auto* ext_p = ext();
+    sc_scoped_lock lock( ext_p->collectable_mutex );
     m_collectable->push_back( zombie );
+    ext_p->has_collectables.store( true, std::memory_order_release );
 }
 
 void sc_simcontext::do_collect_processes()
 {
+    auto* ext_p = ext();
+    if ( SC_LIKELY_( ext_p == nullptr || !ext_p->has_collectables.load( std::memory_order_acquire ) ) ) {
+        return;
+    }
     while( true )
     {
         sc_process_b* del_p = nullptr;
         {
-            sc_scoped_lock lock( m_collectable_mutex );
+            sc_scoped_lock lock( ext_p->collectable_mutex );
             if ( m_collectable->empty() ) {
+                ext_p->has_collectables.store( false, std::memory_order_release );
                 break;
             }
             del_p = m_collectable->front();
@@ -1124,8 +1182,8 @@ sc_simcontext::stop()
     }
     if ( stop_mode == SC_STOP_IMMEDIATE ) {
 #ifdef SC_ENABLE_BLOOD_SCHEDULER
-        if ( m_blood_bridge ) {
-            m_blood_bridge->clear_runnables();
+        if ( blood_bridge() ) {
+            blood_bridge()->clear_runnables();
         } else
 #endif
         m_runnable->init();
@@ -1155,7 +1213,7 @@ sc_simcontext::end()
     m_module_registry->simulation_done();
     SC_DO_STAGE_CALLBACK_(simulation_done); // SC_POST_END_OF_SIMULATION
     m_end_of_simulation_called = true;
-    if ( m_sched_profiler ) m_sched_profiler->report_once();
+    if ( sched_profiler() ) sched_profiler()->report_once();
 }
 
 void
@@ -1342,12 +1400,66 @@ sc_simcontext::create_thread_process(
 sc_cor*
 sc_simcontext::next_cor()
 {
+    if ( SC_LIKELY_( sc_tl_cor_batch.active ) ) {
+        if ( SC_UNLIKELY_( m_error.load( std::memory_order_relaxed ) != nullptr ||
+                           ( m_forced_stop.load( std::memory_order_relaxed ) &&
+                             stop_mode == SC_STOP_IMMEDIATE ) ) ) {
+            if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) sched_profiler()->on_thread_switch( nullptr );
+            return sc_tl_cor_batch.is_mt ? m_cor_pkg->get_main() : m_cor;
+        }
+        if ( SC_UNLIKELY_( sc_tl_cor_batch.prio_count != 0u ) ) {
+            while ( !sc_tl_cor_priority.empty() ) {
+                sc_thread_handle next = sc_tl_cor_priority.back();
+                sc_tl_cor_priority.pop_back();
+                sc_tl_cor_batch.prio_count = static_cast<uint32_t>( sc_tl_cor_priority.size() );
+                if ( next != nullptr && next->m_cor_p != nullptr ) {
+                    next->set_next_runnable( nullptr );
+                    set_curr_proc( static_cast<sc_process_b*>( next ) );
+                    if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) sched_profiler()->on_thread_switch( next );
+                    return next->m_cor_p;
+                }
+            }
+        }
+        while ( sc_tl_cor_batch.idx < sc_tl_cor_batch.len ) {
+            auto* next = reinterpret_cast<sc_thread_handle>(
+                static_cast<uintptr_t>( sc_tl_cor_batch.procs[sc_tl_cor_batch.idx++] ) );
+            if ( SC_LIKELY_( next != nullptr && next->m_cor_p != nullptr ) ) {
+                next->set_next_runnable( nullptr );
+                set_curr_proc( static_cast<sc_process_b*>( next ) );
+                if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) sched_profiler()->on_thread_switch( next );
+                return next->m_cor_p;
+            }
+        }
+        // In 1T mode with no woken SC_METHODs, toggle sc_tl_cor_next_wave directly
+        // without bouncing back to main/Blood (accelerates immediate-notify sc_fifo chains).
+        while ( !sc_tl_cor_batch.is_mt && !sc_tl_cor_batch.has_methods &&
+                sc_tl_cor_batch.next_count != 0u ) {
+            sc_tl_cor_owned_wave.swap( sc_tl_cor_next_wave );
+            sc_tl_cor_next_wave.clear();
+            sc_tl_cor_batch.next_count = 0u;
+            sc_tl_cor_batch.procs = sc_tl_cor_owned_wave.data();
+            sc_tl_cor_batch.idx   = 0;
+            sc_tl_cor_batch.len   = sc_tl_cor_owned_wave.size();
+            while ( sc_tl_cor_batch.idx < sc_tl_cor_batch.len ) {
+                auto* next = reinterpret_cast<sc_thread_handle>(
+                    static_cast<uintptr_t>( sc_tl_cor_batch.procs[sc_tl_cor_batch.idx++] ) );
+                if ( SC_LIKELY_( next != nullptr && next->m_cor_p != nullptr ) ) {
+                    next->set_next_runnable( nullptr );
+                    set_curr_proc( static_cast<sc_process_b*>( next ) );
+                    if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) sched_profiler()->on_thread_switch( next );
+                    return next->m_cor_p;
+                }
+            }
+        }
+        if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) sched_profiler()->on_thread_switch( nullptr );
+        return sc_tl_cor_batch.is_mt ? m_cor_pkg->get_main() : m_cor;
+    }
     if ( sc_tl_in_blood_worker ) {
-        if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( nullptr );
+        if ( sched_profiler() ) sched_profiler()->on_thread_switch( nullptr );
         return m_cor_pkg->get_main();
     }
     if( m_error ) {
-	if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( nullptr );
+	if ( sched_profiler() ) sched_profiler()->on_thread_switch( nullptr );
 	return m_cor;
     }
 
@@ -1358,11 +1470,45 @@ sc_simcontext::next_cor()
     }
 
     if( thread_h != 0 ) {
-	if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( thread_h );
+	if ( sched_profiler() ) sched_profiler()->on_thread_switch( thread_h );
 	return thread_h->m_cor_p;
     } else {
-	if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( nullptr );
+	if ( sched_profiler() ) sched_profiler()->on_thread_switch( nullptr );
 	return m_cor;
+    }
+}
+
+void
+sc_simcontext::suspend_current_thread( sc_cor* curr_cor )
+{
+#if !defined(SC_USE_PTHREADS) && !defined(SC_USE_STD_THREADS) && !defined(_WIN32)
+    if ( SC_LIKELY_( sc_tl_cor_batch.active &&
+                     sc_tl_cor_batch.prio_count == 0u &&
+                     sc_tl_cor_batch.idx < sc_tl_cor_batch.len &&
+                     m_error.load( std::memory_order_relaxed ) == nullptr &&
+                     !m_forced_stop.load( std::memory_order_relaxed ) ) ) {
+        const std::size_t i = sc_tl_cor_batch.idx;
+        auto* next = reinterpret_cast<sc_thread_handle>(
+            static_cast<uintptr_t>( sc_tl_cor_batch.procs[i] ) );
+        if ( SC_LIKELY_( next != nullptr && next->m_cor_p != nullptr ) ) {
+            sc_tl_cor_batch.idx = i + 1;
+            next->set_next_runnable( nullptr );
+            set_curr_proc( static_cast<sc_process_b*>( next ) );
+            if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) {
+                sched_profiler()->on_thread_switch( next );
+            }
+            if ( SC_LIKELY_( curr_cor != next->m_cor_p ) ) {
+                static_cast<sc_cor_pkg_qt*>( m_cor_pkg )->yield_qt_fast(
+                    static_cast<sc_cor_qt*>( curr_cor ),
+                    static_cast<sc_cor_qt*>( next->m_cor_p ) );
+            }
+            return;
+        }
+    }
+#endif
+    sc_cor* cor_p = next_cor();
+    if ( curr_cor != cor_p ) {
+        m_cor_pkg->yield( cor_p );
     }
 }
 
@@ -1473,8 +1619,8 @@ sc_simcontext::next_time( sc_time& result ) const
         return false;
     }
 #ifdef SC_ENABLE_BLOOD_SCHEDULER
-    if ( m_blood_bridge ) {
-        return m_blood_bridge->next_time( result );
+    if ( blood_bridge() ) {
+        return blood_bridge()->next_time( result );
     }
 #endif
     while( m_timed_events->size()
@@ -1494,8 +1640,8 @@ int
 sc_simcontext::add_delta_event( sc_event* e )
 {
 #ifdef SC_ENABLE_BLOOD_SCHEDULER
-    if ( m_blood_bridge ) {
-        return m_blood_bridge->add_delta_event( e );
+    if ( blood_bridge() ) {
+        return blood_bridge()->add_delta_event( e );
     }
 #endif
     m_delta_events.push_back( e );
@@ -1506,8 +1652,8 @@ void
 sc_simcontext::add_timed_event( sc_event_timed* et )
 {
 #ifdef SC_ENABLE_BLOOD_SCHEDULER
-    if ( m_blood_bridge ) {
-        m_blood_bridge->add_timed_event( et );
+    if ( blood_bridge() ) {
+        blood_bridge()->add_timed_event( et );
         return;
     }
 #endif
@@ -1518,8 +1664,8 @@ void
 sc_simcontext::remove_delta_event( sc_event* e )
 {
 #ifdef SC_ENABLE_BLOOD_SCHEDULER
-    if ( m_blood_bridge ) {
-        m_blood_bridge->remove_delta_event( e );
+    if ( blood_bridge() ) {
+        blood_bridge()->remove_delta_event( e );
         return;
     }
 #endif
@@ -1538,11 +1684,12 @@ sc_simcontext::remove_delta_event( sc_event* e )
 int32_t
 sc_simcontext::blood_run_method( sc_method_handle method_h ) noexcept
 {
+    m_execution_phase = phase_evaluate;
     method_h->set_next_runnable( nullptr );
     set_curr_proc( static_cast<sc_process_b*>( method_h ) );
-    if ( m_sched_profiler ) m_sched_profiler->on_method_begin( method_h );
+    if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) sched_profiler()->on_method_begin( method_h );
     bool ok = method_h->run_process();
-    if ( m_sched_profiler ) m_sched_profiler->on_method_end( method_h );
+    if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) sched_profiler()->on_method_end( method_h );
     reset_curr_proc();
     return ok ? 0 : 1;
 }
@@ -1555,9 +1702,9 @@ sc_simcontext::blood_run_thread( sc_thread_handle thread_h ) noexcept
         return 3; // skipped (no coroutine)
     }
     set_curr_proc( static_cast<sc_process_b*>( thread_h ) );
-    if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( thread_h );
+    if ( sched_profiler() ) sched_profiler()->on_thread_switch( thread_h );
     m_cor_pkg->yield( thread_h->m_cor_p );
-    if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( nullptr );
+    if ( sched_profiler() ) sched_profiler()->on_thread_switch( nullptr );
     reset_curr_proc();
     return m_error.load( std::memory_order_acquire ) ? 1 : 0;
 }
@@ -1571,35 +1718,224 @@ sc_simcontext::blood_run_thread_worker( sc_thread_handle thread_h ) noexcept
     }
     sc_tl_in_blood_worker = true;
     set_curr_proc( static_cast<sc_process_b*>( thread_h ) );
-    if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( thread_h );
+    if ( sched_profiler() ) sched_profiler()->on_thread_switch( thread_h );
     m_cor_pkg->yield( thread_h->m_cor_p );
-    if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( nullptr );
+    if ( sched_profiler() ) sched_profiler()->on_thread_switch( nullptr );
     reset_curr_proc();
     sc_tl_in_blood_worker = false;
     return m_error.load( std::memory_order_acquire ) ? 1 : 0;
 }
 
 bool
+sc_simcontext::blood_cor_batch_push_priority( sc_thread_handle thread_h ) noexcept
+{
+    if ( !sc_tl_cor_batch.active ) {
+        return false;
+    }
+    thread_h->set_next_runnable( reinterpret_cast<sc_thread_handle>( static_cast<uintptr_t>( 1 ) ) );
+    sc_tl_cor_priority.push_back( thread_h );
+    sc_tl_cor_batch.prio_count = static_cast<uint32_t>( sc_tl_cor_priority.size() );
+    return true;
+}
+
+bool
+sc_simcontext::blood_cor_batch_push_next_wave( sc_thread_handle thread_h ) noexcept
+{
+    if ( !sc_tl_cor_batch.active || sc_tl_cor_batch.is_mt ) {
+        return false;
+    }
+    thread_h->set_next_runnable( reinterpret_cast<sc_thread_handle>( static_cast<uintptr_t>( 1 ) ) );
+    sc_tl_cor_next_wave.push_back( static_cast<uint64_t>( reinterpret_cast<uintptr_t>( thread_h ) ) );
+    sc_tl_cor_batch.next_count = static_cast<uint32_t>( sc_tl_cor_next_wave.size() );
+    return true;
+}
+
+void
+sc_simcontext::blood_cor_batch_mark_methods() noexcept
+{
+    if ( sc_tl_cor_batch.active ) {
+        sc_tl_cor_batch.has_methods = true;
+    }
+}
+
+void
+sc_simcontext::blood_cor_batch_remove( sc_thread_handle thread_h ) noexcept
+{
+    if ( !sc_tl_cor_batch.active ) {
+        return;
+    }
+    if ( sc_tl_cor_batch.prio_count != 0u ) {
+        for ( auto& p : sc_tl_cor_priority ) {
+            if ( p == thread_h ) {
+                p = nullptr;
+            }
+        }
+    }
+    const uint64_t target = static_cast<uint64_t>( reinterpret_cast<uintptr_t>( thread_h ) );
+    for ( std::size_t i = sc_tl_cor_batch.idx; i < sc_tl_cor_batch.len; ++i ) {
+        if ( sc_tl_cor_batch.procs[i] == target ) {
+            sc_tl_cor_batch.procs[i] = 0;
+        }
+    }
+    if ( sc_tl_cor_batch.next_count != 0u ) {
+        for ( auto& p : sc_tl_cor_next_wave ) {
+            if ( p == target ) {
+                p = 0;
+            }
+        }
+    }
+}
+
+bool
+sc_simcontext::blood_cor_batch_has_pending() noexcept
+{
+    if ( !sc_tl_cor_batch.active ) {
+        return false;
+    }
+    if ( sc_tl_cor_batch.prio_count != 0u ) {
+        for ( auto* p : sc_tl_cor_priority ) {
+            if ( p != nullptr ) return true;
+        }
+    }
+    for ( std::size_t i = sc_tl_cor_batch.idx; i < sc_tl_cor_batch.len; ++i ) {
+        if ( sc_tl_cor_batch.procs[i] != 0 ) return true;
+    }
+    if ( sc_tl_cor_batch.next_count != 0u ) {
+        for ( auto p : sc_tl_cor_next_wave ) {
+            if ( p != 0 ) return true;
+        }
+    }
+    return false;
+}
+
+int32_t
+sc_simcontext::blood_run_threads_batch( const uint64_t* procs, std::size_t len, bool is_mt ) noexcept
+{
+    if ( len == 0 || procs == nullptr ) {
+        return 3; // skipped
+    }
+    std::size_t first = 0;
+    sc_thread_handle first_h = nullptr;
+    while ( first < len ) {
+        auto* cand = reinterpret_cast<sc_thread_handle>( static_cast<uintptr_t>( procs[first] ) );
+        ++first;
+        if ( cand != nullptr ) {
+            cand->set_next_runnable( nullptr );
+            if ( cand->m_cor_p != nullptr ) {
+                first_h = cand;
+                break;
+            }
+        }
+    }
+    if ( first_h == nullptr ) {
+        return 3; // all skipped
+    }
+
+    sc_tl_cor_batch.procs       = const_cast<uint64_t*>( procs );
+    sc_tl_cor_batch.idx         = first;
+    sc_tl_cor_batch.len         = len;
+    sc_tl_cor_batch.prio_count  = 0u;
+    sc_tl_cor_batch.next_count  = 0u;
+    sc_tl_cor_batch.active      = true;
+    sc_tl_cor_batch.is_mt       = is_mt;
+    sc_tl_cor_batch.has_methods = false;
+
+    set_curr_proc( static_cast<sc_process_b*>( first_h ) );
+    if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) sched_profiler()->on_thread_switch( first_h );
+#if !defined(SC_USE_PTHREADS) && !defined(_WIN32)
+    if ( SC_LIKELY_( !is_mt ) ) {
+        static_cast<sc_cor_pkg_qt*>( m_cor_pkg )->yield_qt_fast(
+            static_cast<sc_cor_qt*>( m_cor ),
+            static_cast<sc_cor_qt*>( first_h->m_cor_p ) );
+    } else {
+        m_cor_pkg->yield( first_h->m_cor_p );
+    }
+#else
+    m_cor_pkg->yield( first_h->m_cor_p );
+#endif
+    if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) sched_profiler()->on_thread_switch( nullptr );
+    reset_curr_proc();
+
+    if ( SC_UNLIKELY_( sc_tl_cor_batch.idx < sc_tl_cor_batch.len ) ) {
+        for ( std::size_t i = sc_tl_cor_batch.idx; i < sc_tl_cor_batch.len; ++i ) {
+            auto* rem = reinterpret_cast<sc_thread_handle>( static_cast<uintptr_t>( sc_tl_cor_batch.procs[i] ) );
+            if ( rem != nullptr ) rem->set_next_runnable( nullptr );
+        }
+    }
+    if ( SC_UNLIKELY_( sc_tl_cor_batch.prio_count != 0u ) ) {
+        for ( auto* rem : sc_tl_cor_priority ) {
+            if ( rem != nullptr ) rem->set_next_runnable( nullptr );
+        }
+        sc_tl_cor_priority.clear();
+        sc_tl_cor_batch.prio_count = 0u;
+    }
+
+    const bool has_err = m_error.load( std::memory_order_acquire ) != nullptr;
+    const bool stop_imm = m_forced_stop.load( std::memory_order_acquire ) && stop_mode == SC_STOP_IMMEDIATE;
+
+    // Deactivate batch BEFORE flushing any remaining next_wave threads to Blood
+    sc_tl_cor_batch.procs       = nullptr;
+    sc_tl_cor_batch.idx         = 0;
+    sc_tl_cor_batch.len         = 0;
+    sc_tl_cor_batch.active      = false;
+    sc_tl_cor_batch.is_mt       = false;
+    sc_tl_cor_batch.has_methods = false;
+
+    if ( SC_UNLIKELY_( sc_tl_cor_batch.next_count != 0u ) ) {
+        sc_tl_cor_batch.next_count = 0u;
+        if ( has_err || stop_imm ) {
+            for ( uint64_t p : sc_tl_cor_next_wave ) {
+                auto* rem = reinterpret_cast<sc_thread_handle>( static_cast<uintptr_t>( p ) );
+                if ( rem != nullptr ) rem->set_next_runnable( nullptr );
+            }
+        } else if ( blood_bridge() != nullptr ) {
+            for ( uint64_t p : sc_tl_cor_next_wave ) {
+                auto* rem = reinterpret_cast<sc_thread_handle>( static_cast<uintptr_t>( p ) );
+                if ( rem != nullptr ) blood_bridge()->push_thread( rem, false );
+            }
+        }
+        sc_tl_cor_next_wave.clear();
+    }
+
+    if ( has_err ) {
+        return 1;
+    }
+    if ( stop_imm ) {
+        return 2;
+    }
+    return 0;
+}
+
+bool
 sc_simcontext::blood_run_update_phase( bool empty_eval_phase ) noexcept
 {
     try {
-        do_collect_processes();
-        if ( m_sched_profiler ) m_sched_profiler->on_update_begin();
+        if ( SC_UNLIKELY_( !m_collectable->empty() ) ) {
+            do_collect_processes();
+        }
+        if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) sched_profiler()->on_update_begin();
         m_execution_phase = phase_update;
         if ( !empty_eval_phase ) {
             m_change_stamp++;
         }
-        m_prim_channel_registry->perform_update();
+        if ( m_prim_channel_registry->pending_updates() ) {
+            if ( blood_bridge() ) blood_bridge()->begin_wave( false );
+            m_prim_channel_registry->perform_update();
+        }
+        const bool stopped = m_forced_stop.load( std::memory_order_acquire );
+        const bool need_full_flush = empty_eval_phase || stopped || ( sched_profiler() != nullptr ) || m_something_to_trace;
+        if ( blood_bridge() ) blood_bridge()->finish_update_phase( need_full_flush );
         SC_DO_STAGE_CALLBACK_(update_done); // SC_POST_UPDATE
-        if ( m_sched_profiler ) m_sched_profiler->on_update_end();
+        if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) sched_profiler()->on_update_end();
         m_execution_phase = phase_notify;
 #if SC_SIMCONTEXT_TRACING_
-        if ( m_something_to_trace ) {
+        if ( SC_UNLIKELY_( m_something_to_trace ) ) {
             trace_cycle( /* delta cycle? */ true );
         }
 #endif
         return m_forced_stop.load( std::memory_order_acquire );
     } catch (...) {
+        if ( blood_bridge() ) blood_bridge()->end_wave( false );
         set_error( sc_handle_exception() );
         return true;
     }
@@ -1611,25 +1947,25 @@ sc_simcontext::blood_delta_hook( uint32_t kind, uint64_t arg ) noexcept
     switch ( kind ) {
     case 0u: // HOOK_DELTA_BEGIN
         m_execution_phase = phase_evaluate;
-        if ( m_sched_profiler ) {
-            m_sched_profiler->on_delta_begin();
-            m_sched_profiler->on_eval_begin();
+        if ( sched_profiler() ) {
+            sched_profiler()->on_delta_begin();
+            sched_profiler()->on_eval_begin();
         }
         return 0;
     case 1u: // HOOK_EVAL_END
         reset_curr_proc();
-        if ( m_sched_profiler ) m_sched_profiler->on_eval_end();
+        if ( sched_profiler() ) sched_profiler()->on_eval_end();
         return 0;
     case 2u: // HOOK_NOTIFY_BEGIN
-        if ( m_sched_profiler ) m_sched_profiler->on_notify_begin( static_cast<std::size_t>(arg) );
+        if ( sched_profiler() ) sched_profiler()->on_notify_begin( static_cast<std::size_t>(arg) );
         return 0;
     case 3u: // HOOK_DELTA_END
         if ( arg == 0u ) {
             m_delta_count++;
         }
-        if ( m_sched_profiler ) {
-            m_sched_profiler->on_notify_end();
-            m_sched_profiler->on_delta_end( arg != 0u );
+        if ( sched_profiler() ) {
+            sched_profiler()->on_notify_end();
+            sched_profiler()->on_delta_end( arg != 0u );
         }
         return m_paused.load( std::memory_order_acquire ) ? 8 : 0;
     case 4u: // HOOK_CHECK_STATUS
@@ -1643,11 +1979,11 @@ sc_simcontext::blood_delta_hook( uint32_t kind, uint64_t arg ) noexcept
         if ( m_paused.load( std::memory_order_acquire ) ) flags |= 8;
         return flags;
     }
-    case 5u: // HOOK_WAVE_BEGIN
-        if ( m_blood_bridge ) m_blood_bridge->begin_parallel_wave();
+    case 5u: // HOOK_WAVE_BEGIN (arg: 0 = 1T wave, 1 = MT parallel wave)
+        if ( blood_bridge() ) blood_bridge()->begin_wave( arg != 0u );
         return 0;
-    case 6u: // HOOK_WAVE_END
-        if ( m_blood_bridge ) m_blood_bridge->end_parallel_wave();
+    case 6u: // HOOK_WAVE_END (arg: 0 = 1T wave, 1 = MT parallel wave)
+        if ( blood_bridge() ) blood_bridge()->end_wave( arg != 0u );
         return 0;
     default:
         return 0;
@@ -1881,9 +2217,9 @@ bool
 sc_simcontext::pending_activity_at_current_time() const
 {
 #ifdef SC_ENABLE_BLOOD_SCHEDULER
-    if ( m_blood_bridge ) {
-        return m_blood_bridge->delta_events_pending() ||
-               !m_blood_bridge->runnable_is_empty() ||
+    if ( blood_bridge() ) {
+        return blood_bridge()->delta_events_pending() ||
+               !blood_bridge()->runnable_is_empty() ||
                m_prim_channel_registry->pending_updates();
     }
 #endif
@@ -1978,7 +2314,7 @@ sc_start( const sc_time& duration, sc_starvation_policy p )
 
     if ( context_p->m_prim_channel_registry->pending_updates()
 #ifdef SC_ENABLE_BLOOD_SCHEDULER
-         || ( context_p->m_blood_bridge ? context_p->m_blood_bridge->delta_events_pending()
+         || ( context_p->blood_bridge() ? context_p->blood_bridge()->delta_events_pending()
                                         : ! context_p->m_delta_events.empty() ) )
 #else
          || ! context_p->m_delta_events.empty() )
@@ -2156,6 +2492,7 @@ SC_API void sc_suspend_all()
     // Update the main simcontext counters
     sc_simcontext* csc = sc_get_curr_simcontext();
     csc->m_suspend++;
+    if ( csc->blood_bridge() ) csc->blood_bridge()->sync_suspended( csc->m_suspend && !csc->m_unsuspendable );
     if (csc->m_suspend == 1) csc->pre_suspend(); // SC_PRE_SUSPEND
 }
 
@@ -2175,6 +2512,7 @@ SC_API void sc_unsuspend_all()
     sc_simcontext* csc = sc_get_curr_simcontext();
     if ( csc->m_suspend ) {
         csc->m_suspend--;
+        if ( csc->blood_bridge() ) csc->blood_bridge()->sync_suspended( csc->m_suspend && !csc->m_unsuspendable );
         if (csc->m_suspend == 0) csc->post_suspend(); // SC_POST_SUSPEND
     } else {
         SC_REPORT_ERROR(SC_ID_UNBALANCED_UNSUSPENDALL_, "");
@@ -2190,8 +2528,10 @@ SC_API void sc_suspendable()
         if (process_p->m_unsuspendable) {
             process_p->m_unsuspendable=false;
 
-            if (sc_get_curr_simcontext()->m_unsuspendable > 0 ) {
-                sc_get_curr_simcontext()->m_unsuspendable--;
+            sc_simcontext* csc = sc_get_curr_simcontext();
+            if (csc->m_unsuspendable > 0 ) {
+                csc->m_unsuspendable--;
+                if ( csc->blood_bridge() ) csc->blood_bridge()->sync_suspended( csc->m_suspend && !csc->m_unsuspendable );
             } else {
                 SC_REPORT_ERROR(SC_ID_UNMATCHED_SUSPENDABLE_, "");
             }
@@ -2210,7 +2550,9 @@ SC_API void sc_unsuspendable()
         if (!process_p->m_unsuspendable) {
             process_p->m_unsuspendable=true;
 
-            sc_get_curr_simcontext()->m_unsuspendable++;
+            sc_simcontext* csc = sc_get_curr_simcontext();
+            csc->m_unsuspendable++;
+            if ( csc->blood_bridge() ) csc->blood_bridge()->sync_suspended( csc->m_suspend && !csc->m_unsuspendable );
         }
     } else {
         SC_REPORT_ERROR(SC_ID_UNSUSPENDABLE_NOTHREAD_, "");

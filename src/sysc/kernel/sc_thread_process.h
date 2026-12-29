@@ -215,16 +215,9 @@ inline void sc_thread_process::suspend_me()
     bool unwinding_preempted = m_unwinding;
 
     sc_simcontext* simc_p = simcontext();
-    sc_cor*         cor_p = simc_p->next_cor();
-
-    // do not switch, if we're about to execute next (e.g. suicide)
-
-    if( m_cor_p != cor_p )
-    {
-        DEBUG_MSG( DEBUG_NAME , this, "suspending thread");
-        simc_p->cor_pkg()->yield( cor_p );
-        DEBUG_MSG( DEBUG_NAME , this, "resuming thread");
-    }
+    DEBUG_MSG( DEBUG_NAME , this, "suspending thread");
+    simc_p->suspend_current_thread( m_cor_p );
+    DEBUG_MSG( DEBUG_NAME , this, "resuming thread");
 
     // IF THERE IS A THROW TO BE DONE FOR THIS PROCESS DO IT NOW:
     //

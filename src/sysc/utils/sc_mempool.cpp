@@ -58,6 +58,8 @@ using std::printf;
 
 namespace sc_core {
 
+extern SC_API std::atomic<bool> g_sc_mt_wave_active;
+
 //  An allocator is one that handles a particular size.  It keeps a
 //  <free_list> from which a cell may be allocated quickly if there
 //  is one available.  If no cell is available from <free_list>, then
@@ -118,14 +120,17 @@ sc_allocator::~sc_allocator()
 void*
 sc_allocator::allocate()
 {
-    while (m_lock.test_and_set(std::memory_order_acquire)) {}
+    const bool need_lock = g_sc_mt_wave_active.load(std::memory_order_relaxed);
+    if (SC_UNLIKELY_(need_lock)) {
+        while (m_lock.test_and_set(std::memory_order_acquire)) {}
+    }
     void* result = 0;
     total_alloc++;
     if (free_list != 0) {
         free_list_alloc++;
         result = free_list;
         free_list = free_list->next;
-        m_lock.clear(std::memory_order_release);
+        if (SC_UNLIKELY_(need_lock)) m_lock.clear(std::memory_order_release);
         return result;
     }
     else if (next_avail != 0) {
@@ -134,7 +139,7 @@ sc_allocator::allocate()
         // next_avail goes beyond the block
         if (next_avail >= block_list + block_size)
             next_avail = 0;
-        m_lock.clear(std::memory_order_release);
+        if (SC_UNLIKELY_(need_lock)) m_lock.clear(std::memory_order_release);
         return result;
     }
     else {  // (next_avail == 0)
@@ -145,7 +150,7 @@ sc_allocator::allocate()
         // Assume that the block will hold more than one cell ... why
         // wouldn't it?
         next_avail = ((char*) result) + cell_size;
-        m_lock.clear(std::memory_order_release);
+        if (SC_UNLIKELY_(need_lock)) m_lock.clear(std::memory_order_release);
         return result;
     }
 }
@@ -153,11 +158,14 @@ sc_allocator::allocate()
 void
 sc_allocator::release(void* p)
 {
-    while (m_lock.test_and_set(std::memory_order_acquire)) {}
+    const bool need_lock = g_sc_mt_wave_active.load(std::memory_order_relaxed);
+    if (SC_UNLIKELY_(need_lock)) {
+        while (m_lock.test_and_set(std::memory_order_acquire)) {}
+    }
     total_freed++;
     ((link*) p)->next = free_list;
     free_list = (link*) p;
-    m_lock.clear(std::memory_order_release);
+    if (SC_UNLIKELY_(need_lock)) m_lock.clear(std::memory_order_release);
 }
 
 void

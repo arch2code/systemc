@@ -152,8 +152,7 @@ public:
 
     bool pending()
     {
-        sc_scoped_lock lock( m_mutex );
-	return m_push_queue.size() != 0;
+        return m_has_pending.load( std::memory_order_acquire );
     }
 
     void suspend()
@@ -168,6 +167,7 @@ public:
     {
         sc_scoped_lock lock( m_mutex );
         m_push_queue.push_back( &prim_channel_ );
+        m_has_pending.store( true, std::memory_order_release );
         m_suspend_semaphore.post();
         // return releases the mutex
     }
@@ -178,6 +178,7 @@ public:
 	{
 	    sc_scoped_lock lock( m_mutex );
 	    m_push_queue.swap( m_pop_queue );
+	    m_has_pending.store( false, std::memory_order_release );
 	    // leaving the block releases the mutex
 	}
 
@@ -217,7 +218,7 @@ public:
         // return releases the mutex
     }
 
-    async_update_list() : m_has_suspending_channels() {}
+    async_update_list() : m_has_suspending_channels(), m_has_pending(false) {}
 
 private:
     sc_host_mutex                   m_mutex;
@@ -226,6 +227,7 @@ private:
     std::vector< sc_prim_channel* > m_pop_queue;
     std::vector< sc_prim_channel* > m_suspending_channels;
     bool                            m_has_suspending_channels;
+    std::atomic<bool>               m_has_pending;
 
 };
 
@@ -336,7 +338,11 @@ sc_prim_channel_registry::perform_update()
 
     // Update the values for the primitive channels in the simulator's list.
 
-    now_p = m_update_list_p.exchange( m_update_list_end, std::memory_order_acq_rel );
+    now_p = m_update_list_p.load( std::memory_order_relaxed );
+    if ( now_p == m_update_list_end ) {
+        return;
+    }
+    m_update_list_p.store( m_update_list_end, std::memory_order_relaxed );
     for ( ; now_p != m_update_list_end; now_p = next_p )
     {
 	next_p = now_p->m_update_next_p.load( std::memory_order_relaxed );

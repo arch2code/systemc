@@ -227,9 +227,12 @@ private:
 //  FOR INTERNAL USE ONLY!
 // ----------------------------------------------------------------------------
 
+class sc_blood_bridge;
+
 class sc_prim_channel_registry
 {
     friend class sc_simcontext;
+    friend class sc_blood_bridge;
 
 public:
 
@@ -317,6 +320,16 @@ inline
 void
 sc_prim_channel_registry::request_update( sc_prim_channel& prim_channel_ )
 {
+    if ( SC_LIKELY_( !g_sc_mt_wave_active.load(std::memory_order_relaxed) ) ) {
+        if ( prim_channel_.m_update_next_p.load(std::memory_order_relaxed) != nullptr ) {
+            return;
+        }
+        prim_channel_.m_update_next_p.store(
+            m_update_list_p.load(std::memory_order_relaxed),
+            std::memory_order_relaxed);
+        m_update_list_p.store(&prim_channel_, std::memory_order_relaxed);
+        return;
+    }
     sc_prim_channel* expected = nullptr;
     if ( !prim_channel_.m_update_next_p.compare_exchange_strong(
             expected, m_update_list_end,
@@ -343,7 +356,7 @@ inline
 void
 sc_prim_channel::request_update()
 {
-    if( m_update_next_p.load(std::memory_order_acquire) == nullptr ) {
+    if( m_update_next_p.load(std::memory_order_relaxed) == nullptr ) {
 	m_registry->request_update( *this );
     }
 }

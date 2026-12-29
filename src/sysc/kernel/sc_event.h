@@ -315,6 +315,10 @@ private:
     void add_static( sc_thread_handle ) const;
     void add_dynamic( sc_method_handle ) const;
     void add_dynamic( sc_thread_handle ) const;
+    void add_static_mt( sc_method_handle ) const;
+    void add_static_mt( sc_thread_handle ) const;
+    void add_dynamic_mt( sc_method_handle ) const;
+    void add_dynamic_mt( sc_thread_handle ) const;
 
     void notify_internal( const sc_time& );
     void notify_next_delta();
@@ -458,8 +462,50 @@ sc_event::notify_delayed( double v, sc_time_unit tu )
     notify_delayed( sc_time( v, tu, m_simc ) );
 }
 
-// add_static / add_dynamic are defined in sc_event.cpp with striped locking
-// so sizeof(sc_event) stays 100% binary-ABI-compatible with stock SystemC 3.0.3.
+// Inline 1T fast path (0 PLT calls, 0 atomics); falls back to striped-lock *_mt in MT waves.
+inline
+void
+sc_event::add_static( sc_method_handle method_h ) const
+{
+    if ( SC_LIKELY_( !g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
+        m_methods_static.push_back( method_h );
+        return;
+    }
+    add_static_mt( method_h );
+}
+
+inline
+void
+sc_event::add_static( sc_thread_handle thread_h ) const
+{
+    if ( SC_LIKELY_( !g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
+        m_threads_static.push_back( thread_h );
+        return;
+    }
+    add_static_mt( thread_h );
+}
+
+inline
+void
+sc_event::add_dynamic( sc_method_handle method_h ) const
+{
+    if ( SC_LIKELY_( !g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
+        m_methods_dynamic.push_back( method_h );
+        return;
+    }
+    add_dynamic_mt( method_h );
+}
+
+inline
+void
+sc_event::add_dynamic( sc_thread_handle thread_h ) const
+{
+    if ( SC_LIKELY_( !g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
+        m_threads_dynamic.push_back( thread_h );
+        return;
+    }
+    add_dynamic_mt( thread_h );
+}
 
 
 // ----------------------------------------------------------------------------

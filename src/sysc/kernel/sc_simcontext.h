@@ -90,7 +90,7 @@ struct SC_API sc_curr_proc_info
 {
     sc_process_b*     process_handle;
     sc_curr_proc_kind kind;
-    sc_curr_proc_info() : process_handle( 0 ), kind( SC_NO_PROC_ ) {}
+    constexpr sc_curr_proc_info() : process_handle( 0 ), kind( SC_NO_PROC_ ) {}
 };
 
 typedef const sc_curr_proc_info* sc_curr_proc_handle;
@@ -98,6 +98,10 @@ typedef const sc_curr_proc_info* sc_curr_proc_handle;
 // Per-OS-thread active process context for multithreaded scheduler execution.
 extern SC_API thread_local sc_curr_proc_info sc_tl_curr_proc_info;
 extern SC_API thread_local sc_process_b*     sc_tl_current_writer;
+
+// True only while a Blood multithreaded worker wave is actively executing.
+// Allows 1T runs and coordinator-only phases to skip atomic spinlocks & CAS loops.
+extern SC_API std::atomic<bool>              g_sc_mt_wave_active;
 
 enum sc_stop_mode {          // sc_stop modes:
     SC_STOP_FINISH_DELTA,
@@ -160,6 +164,14 @@ SC_API void    sc_suspend_all();
 SC_API void    sc_unsuspend_all();
 SC_API void    sc_unsuspendable();
 SC_API void    sc_suspendable();
+
+struct sc_simcontext_ext
+{
+    sc_host_mutex      collectable_mutex;
+    sc_host_mutex      error_mutex;
+    sc_sched_profiler* sched_profiler = nullptr;
+    std::atomic<bool>  has_collectables{false};
+};
 
 // ----------------------------------------------------------------------------
 //  CLASS : sc_simcontext
@@ -321,6 +333,7 @@ public:
     sc_cor_pkg* cor_pkg()
         { return m_cor_pkg; }
     sc_cor* next_cor();
+    void suspend_current_thread( sc_cor* curr_cor );
 
     void add_reset_finder( sc_reset_finder* );
 
@@ -384,8 +397,15 @@ private:
     int32_t blood_run_method( sc_method_handle method_h ) noexcept;
     int32_t blood_run_thread( sc_thread_handle thread_h ) noexcept;
     int32_t blood_run_thread_worker( sc_thread_handle thread_h ) noexcept;
+    int32_t blood_run_threads_batch( const uint64_t* procs, std::size_t len, bool is_mt ) noexcept;
     bool    blood_run_update_phase( bool empty_eval_phase ) noexcept;
     int32_t blood_delta_hook( uint32_t kind, uint64_t arg ) noexcept;
+
+    static bool blood_cor_batch_push_priority( sc_thread_handle thread_h ) noexcept;
+    static bool blood_cor_batch_push_next_wave( sc_thread_handle thread_h ) noexcept;
+    static void blood_cor_batch_mark_methods() noexcept;
+    static void blood_cor_batch_remove( sc_thread_handle thread_h ) noexcept;
+    static bool blood_cor_batch_has_pending() noexcept;
 
     sc_method_handle remove_process( sc_method_handle );
     sc_thread_handle remove_process( sc_thread_handle );
@@ -458,14 +478,15 @@ private:
 
     sc_reset_finder*            m_reset_finder_q; // Q of reset finders to reconcile.
 
+    sc_simcontext_ext* ext() const
+        { return reinterpret_cast<sc_simcontext_ext*>(m_current_writer); }
+    sc_blood_bridge* blood_bridge() const
+        { return reinterpret_cast<sc_blood_bridge*>(m_curr_proc_info.process_handle); }
+    sc_sched_profiler* sched_profiler() const
+        { return ext() ? ext()->sched_profiler : nullptr; }
+
     int                         m_suspend;
     int                         m_unsuspendable;
-
-    // Blood scheduler & MT extensions (appended to preserve stock SystemC 3.0.3 field offsets)
-    sc_host_mutex               m_collectable_mutex;
-    sc_host_mutex               m_error_mutex;
-    sc_blood_bridge*            m_blood_bridge;
-    sc_sched_profiler*          m_sched_profiler;
 
 private:
 
@@ -676,7 +697,7 @@ inline
 void
 sc_simcontext::set_error( sc_report* err )
 {
-    sc_scoped_lock lock( m_error_mutex );
+    sc_scoped_lock lock( ext()->error_mutex );
     sc_report* prev = m_error.exchange( err, std::memory_order_acq_rel );
     delete prev;
 }

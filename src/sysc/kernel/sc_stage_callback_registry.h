@@ -52,6 +52,7 @@ public:
 
     friend class sc_simcontext;
     friend class sc_object;
+    friend class sc_blood_bridge;
     friend SC_API void sc_register_stage_callback(sc_stage_callback_if & cb,
                                                   sc_stage_callback_if::stage_cb_mask mask);
     friend SC_API void sc_unregister_stage_callback(sc_stage_callback_if & cb,
@@ -73,6 +74,8 @@ private: // interface completely internal
 
     void update_done()         const;
     void before_timestep()     const;
+    bool has_update_callbacks() const { return !m_cb_update_vec.empty(); }
+    bool has_timestep_callbacks() const { return !m_cb_timestep_vec.empty(); }
 
     void pre_suspend()         const;
     void post_suspend()        const;

@@ -55,7 +55,7 @@ if (ENABLE_BLOOD_SCHEDULER)
     set(SC_BLOOD_HDR     "${SC_BLOOD_BIN_DIR}/sc_blood_sched.h")
     set(SC_BLOOD_DB      "${SC_BLOOD_BIN_DIR}/.blood-db")
 
-    set(SC_BLOOD_BUILD_FLAGS "--release")
+    set(SC_BLOOD_BUILD_FLAGS "--release" "--opt" "3" "--lto" "thin")
     if (CMAKE_BUILD_TYPE STREQUAL "Debug")
         set(SC_BLOOD_BUILD_FLAGS "--dev")
     elseif (CMAKE_BUILD_TYPE STREQUAL "Asan" OR CMAKE_BUILD_TYPE STREQUAL "ASAN")
@@ -135,6 +135,8 @@ function(add_systemc_library libName scBuildDefine)
           -xassembler-with-cpp>
         $<$<AND:$<COMPILE_LANGUAGE:ASM>,$<OR:$<CXX_COMPILER_ID:Clang>,$<CXX_COMPILER_ID:AppleClang>>>:
           -Qunused-arguments>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<PLATFORM_ID:Linux>,$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>>>:
+          -ftls-model=initial-exec>
         $<$<CXX_COMPILER_ID:MSVC>:/W3 /wd4244 /wd4267 /wd4996>)
 
     target_include_directories(
@@ -148,6 +150,10 @@ function(add_systemc_library libName scBuildDefine)
         target_link_libraries(${libName} PRIVATE sc_blood_sched ${CMAKE_DL_LIBS} m)
         add_dependencies(${libName} sc_blood_sched_build)
     endif (ENABLE_BLOOD_SCHEDULER)
+
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BUILD_SHARED_LIBS)
+        target_link_options(${libName} PRIVATE "-Wl,-Bsymbolic-functions")
+    endif ()
 
     if (APPLE)
       # sc_main is OK to be undefined

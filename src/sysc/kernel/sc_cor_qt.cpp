@@ -51,19 +51,37 @@ static void sanitizer_start_switch_fiber_weak( void** fake, void const* stack, s
 static void sanitizer_finish_switch_fiber_weak(void* fake, void const** old_stack, size_t* old_size)
     __attribute__((__weakref__("__sanitizer_finish_switch_fiber")));
 
+#if defined(__SANITIZE_ADDRESS__)
+#  define SC_QT_ASAN_FIBER 1
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define SC_QT_ASAN_FIBER 1
+#  endif
+#endif
+
 static inline void sc_cor_qt_start_stack_switch( sc_cor_qt* old_cor, sc_cor_qt* new_cor )
 {
+#ifdef SC_QT_ASAN_FIBER
     if (sanitizer_start_switch_fiber_weak != nullptr) {
         sanitizer_start_switch_fiber_weak(&old_cor->m_fake_stack, new_cor->m_stack, new_cor->m_stack_size);
     }
+#else
+    (void)old_cor;
+    (void)new_cor;
+#endif
 }
 
 static inline void sc_cor_qt_finish_stack_switch( sc_cor_qt* old_cor, sc_cor_qt* new_cor )
 {
+#ifdef SC_QT_ASAN_FIBER
     if (sanitizer_finish_switch_fiber_weak != nullptr) {
         auto** stack_bottom = const_cast<const void**>(&old_cor->m_stack);
         sanitizer_finish_switch_fiber_weak(new_cor->m_fake_stack, stack_bottom, &old_cor->m_stack_size);
     }
+#else
+    (void)old_cor;
+    (void)new_cor;
+#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -188,6 +206,10 @@ stack_alloc( void** buf, std::size_t* stack_size )
     return *buf;
 }
 
+// Zero-init trivially-destructible TLS pointers (1-cycle %fs: access under initial-exec)
+static thread_local sc_cor_qt*     tl_qt_curr_cor  = nullptr;
+static thread_local sc_cor_pkg_qt* tl_qt_owner_pkg = nullptr;
+
 // constructor
 
 sc_cor_pkg_qt::sc_cor_pkg_qt( sc_simcontext* simc )
@@ -208,6 +230,8 @@ sc_cor_pkg_qt::get_tls_state()
         st.main_cor.m_fake_stack = nullptr;
         st.curr_cor = &st.main_cor;
         st.owner_pkg = this;
+        tl_qt_curr_cor = &st.main_cor;
+        tl_qt_owner_pkg = this;
     }
     return st;
 }
@@ -218,9 +242,11 @@ sc_cor_pkg_qt::get_tls_state()
 sc_cor_qt*
 sc_cor_pkg_qt::set_current(sc_cor_qt* cor)
 {
-    tls_state& st = get_tls_state();
-    sc_cor_qt* old_cor = st.curr_cor;
-    st.curr_cor = cor;
+    if (SC_UNLIKELY_(tl_qt_owner_pkg != this)) {
+        (void)get_tls_state();
+    }
+    sc_cor_qt* old_cor = tl_qt_curr_cor;
+    tl_qt_curr_cor = cor;
     return old_cor;
 }
 
@@ -280,14 +306,36 @@ sc_cor_qt_yieldhelp( qt_t* sp, void* old_cor_p, void* new_cor_p )
     return 0;
 }
 
+extern "C" void qt_switch_direct( qt_t** old_sp_p, qt_t* new_sp );
+
 void
 sc_cor_pkg_qt::yield( sc_cor* next_cor )
 {
     auto* new_cor = static_cast<sc_cor_qt*>( next_cor );
-    auto* old_cor = set_current( new_cor );
+    if (SC_UNLIKELY_(tl_qt_owner_pkg != this)) {
+        (void)get_tls_state();
+    }
+    sc_cor_qt* old_cor = tl_qt_curr_cor;
+    tl_qt_curr_cor = new_cor;
 
+#if defined(__x86_64__) && !defined(SC_QT_ASAN_FIBER)
+    qt_switch_direct( &old_cor->m_sp, new_cor->m_sp );
+#else
     sc_cor_qt_start_stack_switch( old_cor, new_cor );
     QUICKTHREADS_BLOCK( sc_cor_qt_yieldhelp, old_cor, new_cor, new_cor->m_sp );
+#endif
+}
+
+void
+sc_cor_pkg_qt::yield_qt_fast( sc_cor_qt* old_cor, sc_cor_qt* new_cor )
+{
+    tl_qt_curr_cor = new_cor;
+#if defined(__x86_64__) && !defined(SC_QT_ASAN_FIBER)
+    qt_switch_direct( &old_cor->m_sp, new_cor->m_sp );
+#else
+    sc_cor_qt_start_stack_switch( old_cor, new_cor );
+    QUICKTHREADS_BLOCK( sc_cor_qt_yieldhelp, old_cor, new_cor, new_cor->m_sp );
+#endif
 }
 
 
@@ -308,7 +356,11 @@ void
 sc_cor_pkg_qt::abort( sc_cor* next_cor )
 {
     auto* new_cor = static_cast<sc_cor_qt*>( next_cor );
-    auto* old_cor = set_current( new_cor );
+    if (SC_UNLIKELY_(tl_qt_owner_pkg != this)) {
+        (void)get_tls_state();
+    }
+    sc_cor_qt* old_cor = tl_qt_curr_cor;
+    tl_qt_curr_cor = new_cor;
 
     sc_cor_qt_start_stack_switch( old_cor, new_cor );
     QUICKTHREADS_ABORT( sc_cor_qt_aborthelp, old_cor, new_cor, new_cor->m_sp );

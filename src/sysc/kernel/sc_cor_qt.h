@@ -107,6 +107,9 @@ public:
     // set the current coroutine (per-OS-thread internal helper)
     sc_cor_qt* set_current( sc_cor_qt* );
 
+    // Direct non-virtual fast switch when old_cor is already known (QuickThreads hot path)
+    void yield_qt_fast( sc_cor_qt* old_cor, sc_cor_qt* new_cor );
+
 private:
     struct tls_state {
         sc_cor_qt      main_cor;

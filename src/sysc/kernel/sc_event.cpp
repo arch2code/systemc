@@ -32,6 +32,7 @@
 #include <cstring>
 
 #include "sysc/kernel/sc_event.h"
+#include "sysc/kernel/sc_blood_bridge.h"
 #include "sysc/kernel/sc_kernel_ids.h"
 #include "sysc/kernel/sc_stage_callback_registry.h"
 #include "sysc/kernel/sc_process.h"
@@ -53,15 +54,20 @@ constexpr std::size_t EVENT_LOCK_STRIPES = 256;
 padded_spinlock g_event_locks[EVENT_LOCK_STRIPES];
 
 struct event_stripe_lock {
-    std::atomic_flag& f;
+    std::atomic_flag* f;
     explicit event_stripe_lock(const void* ptr)
-        : f(g_event_locks[(reinterpret_cast<std::uintptr_t>(ptr) >> 6) & (EVENT_LOCK_STRIPES - 1)].flag)
+        : f(nullptr)
     {
-        while (f.test_and_set(std::memory_order_acquire)) {}
+        if (SC_UNLIKELY_(g_sc_mt_wave_active.load(std::memory_order_relaxed))) {
+            f = &g_event_locks[(reinterpret_cast<std::uintptr_t>(ptr) >> 6) & (EVENT_LOCK_STRIPES - 1)].flag;
+            while (f->test_and_set(std::memory_order_acquire)) {}
+        }
     }
     ~event_stripe_lock()
     {
-        f.clear(std::memory_order_release);
+        if (SC_UNLIKELY_(f != nullptr)) {
+            f->clear(std::memory_order_release);
+        }
     }
 };
 } // namespace
@@ -125,43 +131,87 @@ sc_event::notify()
     trigger();
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, cold))
+#endif
+static void sc_warn_stage_forbidden( sc_stage stage, const char* kind, const char* ev_name )
+{
+    std::stringstream msg;
+    msg << "sc_stage = " << stage
+        << ":\n\t " << kind << " notification of `"
+        << ev_name << "' ignored";
+    SC_REPORT_WARNING( SC_ID_STAGE_CALLBACK_FORBIDDEN_, msg.str().c_str() );
+}
+
 void
 sc_event::notify( const sc_time& t )
 {
+    if( SC_LIKELY_( !g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
+        if( m_notify_type == DELTA ) {
+            return;
+        }
+        if( SC_LIKELY_( t == SC_ZERO_TIME ) ) {
+            if( SC_UNLIKELY_( m_simc->get_stage() ) ) {
+                sc_warn_stage_forbidden( m_simc->get_stage(), "delta", name() );
+                return;
+            }
+            if( SC_UNLIKELY_( m_notify_type == TIMED ) ) {
+                sc_assert( m_timed != 0 );
+                m_timed->m_event = 0;
+                m_timed = 0;
+            }
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+            if( SC_LIKELY_( tl_blood_fast_delta_simc == m_simc ) ) {
+                tl_blood_fast_delta_vec->push_back( this );
+                m_delta_event_index = -2;
+                m_notify_type = DELTA;
+                return;
+            }
+#endif
+            m_delta_event_index = m_simc->add_delta_event( this );
+            m_notify_type = DELTA;
+            return;
+        }
+        if( SC_UNLIKELY_( m_simc->get_stage() ) ) {
+            sc_warn_stage_forbidden( m_simc->get_stage(), "timed", name() );
+            return;
+        }
+        if( m_notify_type == TIMED ) {
+            sc_assert( m_timed != 0 );
+            if( m_timed->m_notify_time <= m_simc->time_stamp() + t ) {
+                return;
+            }
+            m_timed->m_event = 0;
+            m_timed = 0;
+        }
+        sc_event_timed* et = new sc_event_timed( this, m_simc->time_stamp() + t );
+        m_simc->add_timed_event( et );
+        m_timed = et;
+        m_notify_type = TIMED;
+        return;
+    }
+
+    // Multithreaded wave path (striped per-event spinlock)
     event_stripe_lock lk( this );
     if( m_notify_type == DELTA ) {
         return;
     }
     if( t == SC_ZERO_TIME ) {
-        if( SC_UNLIKELY_( m_simc->get_stage() ) )
-        {
-            std::stringstream msg;
-            msg << "sc_stage = " << m_simc->get_stage()
-                << ":\n\t delta notification of `"
-                << name() << "' ignored";
-            SC_REPORT_WARNING( SC_ID_STAGE_CALLBACK_FORBIDDEN_
-                             , msg.str().c_str() );
+        if( SC_UNLIKELY_( m_simc->get_stage() ) ) {
+            sc_warn_stage_forbidden( m_simc->get_stage(), "delta", name() );
             return;
         }
         if( m_notify_type == TIMED ) {
-            // remove this event from the timed events set
             sc_assert( m_timed != 0 );
             m_timed->m_event = 0;
             m_timed = 0;
         }
-        // add this event to the delta events set
         m_delta_event_index = m_simc->add_delta_event( this );
         m_notify_type = DELTA;
         return;
     }
-    if( SC_UNLIKELY_( m_simc->get_stage() ) )
-    {
-        std::stringstream msg;
-        msg << "sc_stage = " << m_simc->get_stage()
-            << ":\n\t timed notification of `"
-            << name() << "' ignored";
-        SC_REPORT_WARNING( SC_ID_STAGE_CALLBACK_FORBIDDEN_
-                         , msg.str().c_str() );
+    if( SC_UNLIKELY_( m_simc->get_stage() ) ) {
+        sc_warn_stage_forbidden( m_simc->get_stage(), "timed", name() );
         return;
     }
     if( m_notify_type == TIMED ) {
@@ -169,11 +219,9 @@ sc_event::notify( const sc_time& t )
         if( m_timed->m_notify_time <= m_simc->time_stamp() + t ) {
             return;
         }
-        // remove this event from the timed events set
         m_timed->m_event = 0;
         m_timed = 0;
     }
-    // add this event to the timed events set
     sc_event_timed* et = new sc_event_timed( this, m_simc->time_stamp() + t );
     m_simc->add_timed_event( et );
     m_timed = et;
@@ -417,8 +465,9 @@ sc_event::trigger()
 
     // trigger the static sensitive methods
 
-    if( ( size = m_methods_static.size() ) != 0 )
+    if( SC_UNLIKELY_( !m_methods_static.empty() ) )
     {
+        size = static_cast<int>( m_methods_static.size() );
         sc_method_handle* l_methods_static = &m_methods_static[0];
         int i = size - 1;
         do {
@@ -429,29 +478,29 @@ sc_event::trigger()
 
     // trigger the dynamic sensitive methods
 
-
-    if( ( size = m_methods_dynamic.size() ) != 0 )
+    if( SC_UNLIKELY_( !m_methods_dynamic.empty() ) )
     {
-	last_i = size - 1;
-	sc_method_handle* l_methods_dynamic = &m_methods_dynamic[0];
-	for ( int i = 0; i <= last_i; i++ )
-	{
-	    sc_method_handle method_h = l_methods_dynamic[i];
-	    if ( method_h->trigger_dynamic( this ) )
-	    {
-		l_methods_dynamic[i] = l_methods_dynamic[last_i];
-		last_i--;
-		i--;
-	    }
-	}
+        size = static_cast<int>( m_methods_dynamic.size() );
+        last_i = size - 1;
+        sc_method_handle* l_methods_dynamic = &m_methods_dynamic[0];
+        for ( int i = 0; i <= last_i; i++ )
+        {
+            sc_method_handle method_h = l_methods_dynamic[i];
+            if ( method_h->trigger_dynamic( this ) )
+            {
+                l_methods_dynamic[i] = l_methods_dynamic[last_i];
+                last_i--;
+                i--;
+            }
+        }
         m_methods_dynamic.resize(last_i+1);
     }
 
-
     // trigger the static sensitive threads
 
-    if( ( size = m_threads_static.size() ) != 0 )
+    if( SC_UNLIKELY_( !m_threads_static.empty() ) )
     {
+        size = static_cast<int>( m_threads_static.size() );
         sc_thread_handle* l_threads_static = &m_threads_static[0];
         int i = size - 1;
         do {
@@ -462,21 +511,72 @@ sc_event::trigger()
 
     // trigger the dynamic sensitive threads
 
-    if( ( size = m_threads_dynamic.size() ) != 0 )
+    if( SC_LIKELY_( !m_threads_dynamic.empty() ) )
     {
-	last_i = size - 1;
-	sc_thread_handle* l_threads_dynamic = &m_threads_dynamic[0];
-	for ( int i = 0; i <= last_i; i++ )
-	{
-	    sc_thread_handle thread_h = l_threads_dynamic[i];
-	    if ( thread_h->trigger_dynamic( this ) )
-	    {
-		l_threads_dynamic[i] = l_threads_dynamic[last_i];
-		i--;
-		last_i--;
-	    }
-	}
-        m_threads_dynamic.resize(last_i+1);
+        size = static_cast<int>( m_threads_dynamic.size() );
+        sc_thread_handle* l_threads_dynamic = &m_threads_dynamic[0];
+        if( SC_LIKELY_( size == 1 ) ) {
+            sc_thread_handle thread_h = l_threads_dynamic[0];
+            if ( SC_LIKELY_( thread_h->m_state == sc_process_b::ps_normal &&
+                             thread_h->m_trigger_type == sc_process_b::EVENT &&
+                             !thread_h->is_runnable() &&
+                             sc_tl_curr_proc_info.process_handle != static_cast<sc_process_b*>(thread_h) ) ) {
+                thread_h->m_timed_out = false;
+                thread_h->m_event_p = 0;
+                thread_h->m_trigger_type = sc_process_b::STATIC;
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+                if ( SC_LIKELY_( tl_blood_fast_notify_simc == m_simc ) ) {
+                    thread_h->set_next_runnable(
+                        reinterpret_cast<sc_thread_handle>( static_cast<uintptr_t>( 1 ) ) );
+                    tl_blood_fast_notify_threads->push_back(
+                        static_cast<uint64_t>( reinterpret_cast<uintptr_t>( thread_h ) ) );
+                } else
+#endif
+                {
+                    m_simc->push_runnable_thread( thread_h );
+                }
+                m_threads_dynamic.clear();
+            } else if( thread_h->trigger_dynamic( this ) ) {
+                m_threads_dynamic.clear();
+            }
+        } else {
+            last_i = size - 1;
+            for ( int i = 0; i <= last_i; i++ )
+            {
+                sc_thread_handle thread_h = l_threads_dynamic[i];
+                if ( SC_LIKELY_( thread_h->m_state == sc_process_b::ps_normal &&
+                                 thread_h->m_trigger_type == sc_process_b::EVENT &&
+                                 !thread_h->is_runnable() &&
+                                 sc_tl_curr_proc_info.process_handle != static_cast<sc_process_b*>(thread_h) ) ) {
+                    thread_h->m_timed_out = false;
+                    thread_h->m_event_p = 0;
+                    thread_h->m_trigger_type = sc_process_b::STATIC;
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+                    if ( SC_LIKELY_( tl_blood_fast_notify_simc == m_simc ) ) {
+                        thread_h->set_next_runnable(
+                            reinterpret_cast<sc_thread_handle>( static_cast<uintptr_t>( 1 ) ) );
+                        tl_blood_fast_notify_threads->push_back(
+                            static_cast<uint64_t>( reinterpret_cast<uintptr_t>( thread_h ) ) );
+                    } else
+#endif
+                    {
+                        m_simc->push_runnable_thread( thread_h );
+                    }
+                    l_threads_dynamic[i] = l_threads_dynamic[last_i];
+                    i--;
+                    last_i--;
+                } else if ( thread_h->trigger_dynamic( this ) ) {
+                    l_threads_dynamic[i] = l_threads_dynamic[last_i];
+                    i--;
+                    last_i--;
+                }
+            }
+            if( last_i < 0 ) {
+                m_threads_dynamic.clear();
+            } else {
+                m_threads_dynamic.resize(last_i+1);
+            }
+        }
     }
 }
 
@@ -486,28 +586,28 @@ bool sc_event::triggered() const
 }
 
 void
-sc_event::add_static( sc_method_handle method_h ) const
+sc_event::add_static_mt( sc_method_handle method_h ) const
 {
     event_stripe_lock lk( this );
     m_methods_static.push_back( method_h );
 }
 
 void
-sc_event::add_static( sc_thread_handle thread_h ) const
+sc_event::add_static_mt( sc_thread_handle thread_h ) const
 {
     event_stripe_lock lk( this );
     m_threads_static.push_back( thread_h );
 }
 
 void
-sc_event::add_dynamic( sc_method_handle method_h ) const
+sc_event::add_dynamic_mt( sc_method_handle method_h ) const
 {
     event_stripe_lock lk( this );
     m_methods_dynamic.push_back( method_h );
 }
 
 void
-sc_event::add_dynamic( sc_thread_handle thread_h ) const
+sc_event::add_dynamic_mt( sc_thread_handle thread_h ) const
 {
     event_stripe_lock lk( this );
     m_threads_dynamic.push_back( thread_h );
@@ -592,7 +692,7 @@ sc_event::remove_dynamic( sc_thread_handle thread_h_ ) const
 //  Class for storing the time to notify a timed event.
 // ----------------------------------------------------------------------------
 
-// dedicated memory management; protected by spinlock for MT-safety
+// dedicated memory management: zero-atomic fast path in 1T, TLS batch cache in MT
 
 union sc_event_timed_u
 {
@@ -606,26 +706,58 @@ sc_event_timed_u* free_list = 0;
 static
 padded_spinlock g_event_timed_lock;
 
+#if defined(__GNUC__) || defined(__clang__)
+static __thread sc_event_timed_u* tl_timed_free_list = 0;
+#else
+static thread_local sc_event_timed_u* tl_timed_free_list = 0;
+#endif
+
+static sc_event_timed_u*
+alloc_timed_slab( int count )
+{
+    sc_event_timed_u* slab =
+        (sc_event_timed_u*) malloc( static_cast<std::size_t>(count) * sizeof( sc_event_timed_u ) );
+    int i = 0;
+    for( ; i < count - 1; ++ i ) {
+        slab[i].next = &slab[i + 1];
+    }
+    slab[i].next = 0;
+    return slab;
+}
+
 void*
 sc_event_timed::allocate()
 {
     const int ALLOC_SIZE = 64;
 
-    while( g_event_timed_lock.flag.test_and_set( std::memory_order_acquire ) ) {}
-
-    if( free_list == 0 ) {
-        free_list = (sc_event_timed_u*) malloc( ALLOC_SIZE *
-                                                sizeof( sc_event_timed_u ) );
-        int i = 0;
-        for( ; i < ALLOC_SIZE - 1; ++ i ) {
-            free_list[i].next = &free_list[i + 1];
+    if( SC_UNLIKELY_( g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
+        if( SC_UNLIKELY_( tl_timed_free_list == 0 ) ) {
+            const int BATCH = 32;
+            while( g_event_timed_lock.flag.test_and_set( std::memory_order_acquire ) ) {}
+            if( free_list == 0 ) {
+                free_list = alloc_timed_slab( ALLOC_SIZE );
+            }
+            sc_event_timed_u* head = free_list;
+            sc_event_timed_u* tail = head;
+            for( int i = 1; i < BATCH && tail->next != 0; ++i ) {
+                tail = tail->next;
+            }
+            free_list = tail->next;
+            tail->next = 0;
+            g_event_timed_lock.flag.clear( std::memory_order_release );
+            tl_timed_free_list = head;
         }
-        free_list[i].next = 0;
+        sc_event_timed_u* q = tl_timed_free_list;
+        tl_timed_free_list = q->next;
+        return q;
     }
 
+    // Single-threaded / coordinator-only fast path: zero atomics
+    if( free_list == 0 ) {
+        free_list = alloc_timed_slab( ALLOC_SIZE );
+    }
     sc_event_timed_u* q = free_list;
     free_list = free_list->next;
-    g_event_timed_lock.flag.clear( std::memory_order_release );
     return q;
 }
 
@@ -634,10 +766,15 @@ sc_event_timed::deallocate( void* p )
 {
     if( p != 0 ) {
         sc_event_timed_u* q = reinterpret_cast<sc_event_timed_u*>( p );
-        while( g_event_timed_lock.flag.test_and_set( std::memory_order_acquire ) ) {}
-        q->next = free_list;
-        free_list = q;
-        g_event_timed_lock.flag.clear( std::memory_order_release );
+        if( SC_UNLIKELY_( g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
+            while( g_event_timed_lock.flag.test_and_set( std::memory_order_acquire ) ) {}
+            q->next = free_list;
+            free_list = q;
+            g_event_timed_lock.flag.clear( std::memory_order_release );
+        } else {
+            q->next = free_list;
+            free_list = q;
+        }
     }
 }
 
