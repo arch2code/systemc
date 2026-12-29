@@ -74,10 +74,17 @@ inline
 void
 sc_simcontext::set_curr_proc( sc_process_b* process_h )
 {
-    sc_tl_curr_proc_info.process_handle = process_h;
-    sc_tl_curr_proc_info.kind           = process_h->proc_kind();
-    sc_tl_current_writer =
+    const sc_curr_proc_kind k = process_h->proc_kind();
+    sc_process_b* w =
       (m_write_check != SC_SIGNAL_WRITE_CHECK_DISABLE_) ? process_h : 0;
+    sc_tl_curr_proc_info.process_handle = process_h;
+    sc_tl_curr_proc_info.kind           = k;
+    sc_tl_current_writer                = w;
+    if ( SC_LIKELY_( !g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
+        m_curr_proc_info.process_handle = process_h;
+        m_curr_proc_info.kind           = k;
+        m_current_writer                = w;
+    }
 }
 
 inline
@@ -87,6 +94,11 @@ sc_simcontext::reset_curr_proc()
     sc_tl_curr_proc_info.process_handle = 0;
     sc_tl_curr_proc_info.kind           = SC_NO_PROC_;
     sc_tl_current_writer                = 0;
+    if ( SC_LIKELY_( !g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
+        m_curr_proc_info.process_handle = 0;
+        m_curr_proc_info.kind           = SC_NO_PROC_;
+        m_current_writer                = 0;
+    }
     sc_process_b::m_last_created_process_p = 0;
 }
 
@@ -173,6 +185,10 @@ sc_simcontext::preempt_with( sc_thread_handle thread_h )
 	sc_tl_curr_proc_info = caller_info;
 	sc_tl_current_writer =
 	  (m_write_check != SC_SIGNAL_WRITE_CHECK_DISABLE_) ? caller_info.process_handle : 0;
+	if ( SC_LIKELY_( !g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
+	    m_curr_proc_info = caller_info;
+	    m_current_writer = sc_tl_current_writer;
+	}
         DEBUG_MSG(DEBUG_NAME, thread_h, "back from preempting method w/thread");
 	method_p->check_for_throws();
     }

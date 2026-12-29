@@ -167,6 +167,7 @@ SC_API void    sc_suspendable();
 
 struct sc_simcontext_ext
 {
+    sc_process_list*   collectable = nullptr;
     sc_host_mutex      collectable_mutex;
     sc_host_mutex      error_mutex;
     sc_sched_profiler* sched_profiler = nullptr;
@@ -479,9 +480,13 @@ private:
     sc_reset_finder*            m_reset_finder_q; // Q of reset finders to reconcile.
 
     sc_simcontext_ext* ext() const
-        { return reinterpret_cast<sc_simcontext_ext*>(m_current_writer); }
+        { return reinterpret_cast<sc_simcontext_ext*>(m_collectable); }
     sc_blood_bridge* blood_bridge() const
-        { return reinterpret_cast<sc_blood_bridge*>(m_curr_proc_info.process_handle); }
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+        { return reinterpret_cast<sc_blood_bridge*>(m_runnable); }
+#else
+        { return nullptr; }
+#endif
     sc_sched_profiler* sched_profiler() const
         { return ext() ? ext()->sched_profiler : nullptr; }
 

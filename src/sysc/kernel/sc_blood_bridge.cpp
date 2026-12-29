@@ -741,6 +741,7 @@ sc_blood_bridge::sc_blood_bridge(sc_simcontext* simc)
     , m_pending_timestep_et(nullptr)
     , m_ex{}
     , m_has_cross_cancels(false)
+    , m_has_destroyed_imm(false)
 {
     ensure_blood_thread();
     m_handle = sc_blood_sched_create(m_mode, m_num_threads);
@@ -800,6 +801,7 @@ void sc_blood_bridge::ensure_worker_pool()
         m_worker_batches.resize(w);
         for (auto& wb : m_worker_batches) {
             wb.delta_evs.reserve(64);
+            wb.imm_evs.reserve(16);
             wb.timed_times.reserve(64);
             wb.timed_ets.reserve(64);
         }
@@ -896,7 +898,91 @@ void sc_blood_bridge::end_wave(bool is_mt) noexcept
     }
     tl_blood_bridge = nullptr;
     tl_blood_worker_id = -1;
+    if (is_mt) {
+        flush_deferred_immediates();
+    }
     flush_worker_batches();
+}
+
+void sc_blood_bridge::defer_immediate_notify(sc_event* e, sc_process_b* notifier) noexcept
+{
+    if (tl_blood_bridge == this && tl_blood_worker_id >= 0) {
+        m_worker_batches[static_cast<std::size_t>(tl_blood_worker_id)].imm_evs.push_back(
+            deferred_imm{e, notifier});
+        return;
+    }
+    // Fallback if called outside a bound worker slot
+    sc_scoped_lock clk(m_cancel_mutex);
+    m_worker_batches[0].imm_evs.push_back(deferred_imm{e, notifier});
+}
+
+void sc_blood_bridge::cancel_deferred_immediate(sc_event* e) noexcept
+{
+    if (tl_blood_bridge == this && tl_blood_worker_id >= 0) {
+        auto& vec = m_worker_batches[static_cast<std::size_t>(tl_blood_worker_id)].imm_evs;
+        for (auto& item : vec) {
+            if (item.ev == e) {
+                item.ev = nullptr;
+            }
+        }
+    }
+    sc_scoped_lock clk(m_cancel_mutex);
+    m_destroyed_imm_events.insert(e);
+    m_has_destroyed_imm.store(true, std::memory_order_release);
+}
+
+void sc_blood_bridge::flush_deferred_immediates() noexcept
+{
+    bool any = false;
+    for (const auto& wb : m_worker_batches) {
+        if (!wb.imm_evs.empty()) {
+            any = true;
+            break;
+        }
+    }
+    const bool has_destroyed = m_has_destroyed_imm.load(std::memory_order_acquire);
+    if (!any) {
+        if (has_destroyed) {
+            m_destroyed_imm_events.clear();
+            m_has_destroyed_imm.store(false, std::memory_order_relaxed);
+        }
+        return;
+    }
+    m_batching_notify_pushes = true;
+    const sc_curr_proc_info saved = sc_tl_curr_proc_info;
+    try {
+        for (auto& wb : m_worker_batches) {
+            for (const auto& item : wb.imm_evs) {
+                if (item.ev == nullptr) {
+                    continue;
+                }
+                if (has_destroyed &&
+                    m_destroyed_imm_events.find(item.ev) != m_destroyed_imm_events.end()) {
+                    continue;
+                }
+                sc_tl_curr_proc_info.process_handle = item.notifier;
+                sc_tl_curr_proc_info.kind =
+                    item.notifier ? item.notifier->proc_kind() : SC_NO_PROC_;
+                item.ev->trigger_deferred_imm();
+            }
+            wb.imm_evs.clear();
+        }
+    } catch (...) {
+        sc_tl_curr_proc_info = saved;
+        if (has_destroyed) {
+            m_destroyed_imm_events.clear();
+            m_has_destroyed_imm.store(false, std::memory_order_relaxed);
+        }
+        flush_notify_pushes();
+        m_simc->set_error(sc_handle_exception());
+        return;
+    }
+    sc_tl_curr_proc_info = saved;
+    if (has_destroyed) {
+        m_destroyed_imm_events.clear();
+        m_has_destroyed_imm.store(false, std::memory_order_relaxed);
+    }
+    flush_notify_pushes();
 }
 
 void sc_blood_bridge::flush_pending_batches() noexcept
@@ -1545,12 +1631,15 @@ void sc_blood_bridge::simulate(const sc_time& until_t)
 namespace sc_core {
 
 sc_blood_bridge::sc_blood_bridge(sc_simcontext* simc)
-    : m_simc(simc), m_handle(0), m_pool_client(0), m_worker_threads(), m_mode(0), m_num_threads(1), m_in_parallel_wave(false), m_batching_notify_pushes(false), m_saw_blood_push(false), m_in_simulate_1t(false), m_pending_timestep_et(nullptr), m_ex{}, m_has_cross_cancels(false)
+    : m_simc(simc), m_handle(0), m_pool_client(0), m_worker_threads(), m_mode(0), m_num_threads(1), m_in_parallel_wave(false), m_batching_notify_pushes(false), m_saw_blood_push(false), m_in_simulate_1t(false), m_pending_timestep_et(nullptr), m_ex{}, m_has_cross_cancels(false), m_has_destroyed_imm(false)
 {}
 
 sc_blood_bridge::~sc_blood_bridge() = default;
 void sc_blood_bridge::begin_wave(bool) noexcept {}
 void sc_blood_bridge::end_wave(bool) noexcept {}
+void sc_blood_bridge::defer_immediate_notify(sc_event*, sc_process_b*) noexcept {}
+void sc_blood_bridge::cancel_deferred_immediate(sc_event*) noexcept {}
+void sc_blood_bridge::flush_deferred_immediates() noexcept {}
 void sc_blood_bridge::flush_pending_batches() noexcept {}
 void sc_blood_bridge::finish_update_phase(bool) noexcept {}
 bool sc_blood_bridge::has_local_delta_events() const noexcept { return false; }

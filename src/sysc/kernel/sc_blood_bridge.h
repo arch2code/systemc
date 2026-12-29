@@ -91,6 +91,8 @@ public:
     // Wave bracketing (is_mt=false for 1T bulk batching, is_mt=true for MT parallel wave)
     void begin_wave(bool is_mt) noexcept;
     void end_wave(bool is_mt) noexcept;
+    void defer_immediate_notify(sc_event* e, sc_process_b* notifier) noexcept;
+    void cancel_deferred_immediate(sc_event* e) noexcept;
     void flush_pending_batches() noexcept;
     void finish_update_phase(bool force_flush) noexcept;
     bool has_local_delta_events() const noexcept;
@@ -113,12 +115,19 @@ private:
     sc_blood_bridge(const sc_blood_bridge&) = delete;
     sc_blood_bridge& operator=(const sc_blood_bridge&) = delete;
 
+    struct deferred_imm
+    {
+        sc_event*     ev;
+        sc_process_b* notifier;
+    };
+
     struct alignas(64) worker_batch
     {
-        std::vector<sc_event*> delta_evs;
-        std::vector<uint64_t>  timed_times;
-        std::vector<uint64_t>  timed_ets;
-        bool                   had_cancel = false;
+        std::vector<sc_event*>    delta_evs;
+        std::vector<deferred_imm> imm_evs;
+        std::vector<uint64_t>     timed_times;
+        std::vector<uint64_t>     timed_ets;
+        bool                      had_cancel = false;
     };
 
     struct island_cache_slot
@@ -131,6 +140,7 @@ private:
 
     void ensure_worker_pool();
     void shutdown_worker_pool();
+    void flush_deferred_immediates() noexcept;
     void flush_worker_batches() noexcept;
     void flush_notify_pushes() noexcept;
 
@@ -168,8 +178,10 @@ private:
     alignas(64) uint64_t     m_ex[18];
 
     std::atomic<bool>              m_has_cross_cancels;
+    std::atomic<bool>              m_has_destroyed_imm;
     sc_host_mutex                  m_cancel_mutex;
     std::unordered_set<sc_event*>  m_cross_cancelled_events;
+    std::unordered_set<sc_event*>  m_destroyed_imm_events;
 
     mutable sc_host_mutex                          m_mutex;
     std::unordered_map<const sc_module*, uint64_t> m_module_to_island;

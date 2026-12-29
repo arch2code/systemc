@@ -332,6 +332,8 @@ private:
     void reset();
 
     void trigger();
+    void trigger_deferred_imm();
+    void trigger_waiters();
 
 private:
 

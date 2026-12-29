@@ -26,10 +26,53 @@
   CHANGE LOG IS AT THE END OF THE FILE
  *****************************************************************************/
 
+#include <atomic>
+#include <cstdint>
 #include "sysc/communication/sc_mutex.h"
 #include "sysc/kernel/sc_simcontext.h"
+#include "sysc/kernel/sc_simcontext_int.h"
 
 namespace sc_core {
+
+namespace {
+struct alignas(64) mutex_spinlock {
+    std::atomic_flag flag = ATOMIC_FLAG_INIT;
+};
+
+constexpr std::size_t MUTEX_LOCK_STRIPES = 64;
+mutex_spinlock g_mutex_locks[MUTEX_LOCK_STRIPES];
+
+struct mutex_stripe_lock {
+    std::atomic_flag* f;
+    explicit mutex_stripe_lock(const void* ptr) noexcept : f(nullptr)
+    {
+        if (SC_UNLIKELY_(g_sc_mt_wave_active.load(std::memory_order_relaxed))) {
+            f = &g_mutex_locks[(reinterpret_cast<std::uintptr_t>(ptr) >> 6) & (MUTEX_LOCK_STRIPES - 1)].flag;
+            while (f->test_and_set(std::memory_order_acquire)) {}
+        }
+    }
+    ~mutex_stripe_lock() noexcept
+    {
+        if (SC_UNLIKELY_(f != nullptr)) {
+            f->clear(std::memory_order_release);
+        }
+    }
+    void unlock() noexcept
+    {
+        if (SC_UNLIKELY_(f != nullptr)) {
+            f->clear(std::memory_order_release);
+            f = nullptr;
+        }
+    }
+    void relock(const void* ptr) noexcept
+    {
+        if (SC_UNLIKELY_(g_sc_mt_wave_active.load(std::memory_order_relaxed))) {
+            f = &g_mutex_locks[(reinterpret_cast<std::uintptr_t>(ptr) >> 6) & (MUTEX_LOCK_STRIPES - 1)].flag;
+            while (f->test_and_set(std::memory_order_acquire)) {}
+        }
+    }
+};
+} // namespace
 
 // ----------------------------------------------------------------------------
 //  CLASS : sc_mutex
@@ -64,11 +107,15 @@ sc_mutex::~sc_mutex()
 int
 sc_mutex::lock()
 {
-    if ( m_owner == sc_get_current_process_b()) return 0;
+    sc_process_b* me = sc_get_current_process_b();
+    mutex_stripe_lock lk( this );
+    if ( m_owner == me ) return 0;
     while( in_use() ) {
+	lk.unlock();
 	sc_core::wait( m_free, sc_get_curr_simcontext() );
+	lk.relock( this );
     }
-    m_owner = sc_get_current_process_b();
+    m_owner = me;
     return 0;
 }
 
@@ -78,11 +125,13 @@ sc_mutex::lock()
 int
 sc_mutex::trylock()
 {
-    if ( m_owner == sc_get_current_process_b()) return 0;
+    sc_process_b* me = sc_get_current_process_b();
+    mutex_stripe_lock lk( this );
+    if ( m_owner == me ) return 0;
     if( in_use() ) {
 	return -1;
     }
-    m_owner = sc_get_current_process_b();
+    m_owner = me;
     return 0;
 }
 
@@ -92,10 +141,13 @@ sc_mutex::trylock()
 int
 sc_mutex::unlock()
 {
-    if( m_owner != sc_get_current_process_b() ) {
+    sc_process_b* me = sc_get_current_process_b();
+    mutex_stripe_lock lk( this );
+    if( m_owner != me ) {
 	return -1;
     }
     m_owner = 0;
+    lk.unlock();
     m_free.notify();
     return 0;
 }

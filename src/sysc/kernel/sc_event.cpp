@@ -128,6 +128,14 @@ sc_event::notify()
         return;
     }
     cancel();
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    if( SC_UNLIKELY_( g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
+        if( sc_blood_bridge* b = m_simc->blood_bridge() ) {
+            b->defer_immediate_notify( this, sc_tl_curr_proc_info.process_handle );
+            return;
+        }
+    }
+#endif
     trigger();
 }
 
@@ -423,6 +431,13 @@ sc_event::sc_event( kernel_tag, const char* name )
 sc_event::~sc_event()
 {
     cancel();
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    if( SC_UNLIKELY_( g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
+        if( sc_blood_bridge* b = m_simc->blood_bridge() ) {
+            b->cancel_deferred_immediate( this );
+        }
+    }
+#endif
     if( in_hierarchy() )
     {
         sc_object_manager* object_manager_p = m_simc->get_object_manager();
@@ -458,7 +473,19 @@ sc_event::trigger()
     m_notify_type = NONE;
     m_delta_event_index = -1;
     m_timed = 0;
+    trigger_waiters();
+}
 
+void
+sc_event::trigger_deferred_imm()
+{
+    m_trigger_stamp = m_simc->change_stamp();
+    trigger_waiters();
+}
+
+inline void
+sc_event::trigger_waiters()
+{
     int       last_i; // index of last element in vector now accessing.
     int       size;   // size of vector now accessing.
 

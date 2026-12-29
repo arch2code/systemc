@@ -364,8 +364,9 @@ sc_simcontext::init()
     m_timed_events = new sc_ppq<sc_event_timed*>( 128, sc_notify_time_compare );
     m_null_event_p = NULL;
     m_something_to_trace = false;
-    m_runnable = new sc_runnable;
-    m_collectable = new sc_process_list;
+    auto* ext_p = new sc_simcontext_ext();
+    ext_p->collectable = new sc_process_list;
+    m_collectable = reinterpret_cast<sc_process_list*>( ext_p );
     m_time_params = new sc_time_params;
     m_curr_time = SC_ZERO_TIME;
     m_change_stamp = 0;
@@ -388,12 +389,10 @@ sc_simcontext::init()
     m_stage = (sc_stage)(0);
     m_suspend = 0;
     m_unsuspendable = 0;
-    auto* ext_p = new sc_simcontext_ext();
-    m_current_writer = reinterpret_cast<sc_process_b*>( ext_p );
 #ifdef SC_ENABLE_BLOOD_SCHEDULER
-    m_curr_proc_info.process_handle = reinterpret_cast<sc_process_b*>( new sc_blood_bridge(this) );
+    m_runnable = reinterpret_cast<sc_runnable*>( new sc_blood_bridge(this) );
 #else
-    m_curr_proc_info.process_handle = nullptr;
+    m_runnable = new sc_runnable;
 #endif
     ext_p->sched_profiler = sc_sched_profiler::env_enabled() ? new sc_sched_profiler() : nullptr;
     ext_p->has_collectables.store(false, std::memory_order_relaxed);
@@ -405,20 +404,19 @@ sc_simcontext::clean()
     // remove remaining zombie processes
     do_collect_processes();
 
-    if ( auto* ext_p = ext() ) {
-        delete ext_p->sched_profiler;
-        ext_p->sched_profiler = nullptr;
-    }
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
     delete blood_bridge();
-    m_curr_proc_info.process_handle = nullptr;
+    m_runnable = nullptr;
+#else
+    delete m_runnable;
+    m_runnable = nullptr;
+#endif
 
     delete m_stub_registry;
     delete m_method_invoker_p;
     delete m_error.exchange(nullptr, std::memory_order_acq_rel);
     delete m_cor_pkg;
     delete m_time_params;
-    delete m_collectable;
-    delete m_runnable;
     delete m_null_event_p;
     delete m_timed_events;
     delete m_process_table;
@@ -430,8 +428,12 @@ sc_simcontext::clean()
     delete m_module_registry;
     delete m_object_manager;
 
-    delete ext();
-    m_current_writer = nullptr;
+    if ( auto* ext_p = ext() ) {
+        delete ext_p->sched_profiler;
+        delete ext_p->collectable;
+        delete ext_p;
+    }
+    m_collectable = nullptr;
 
     m_delta_events.clear();
     m_child_objects.clear();
@@ -1125,7 +1127,7 @@ sc_simcontext::mark_to_collect_process( sc_process_b* zombie )
 {
     auto* ext_p = ext();
     sc_scoped_lock lock( ext_p->collectable_mutex );
-    m_collectable->push_back( zombie );
+    ext_p->collectable->push_back( zombie );
     ext_p->has_collectables.store( true, std::memory_order_release );
 }
 
@@ -1140,12 +1142,12 @@ void sc_simcontext::do_collect_processes()
         sc_process_b* del_p = nullptr;
         {
             sc_scoped_lock lock( ext_p->collectable_mutex );
-            if ( m_collectable->empty() ) {
+            if ( ext_p->collectable->empty() ) {
                 ext_p->has_collectables.store( false, std::memory_order_release );
                 break;
             }
-            del_p = m_collectable->front();
-            m_collectable->pop_front();
+            del_p = ext_p->collectable->front();
+            ext_p->collectable->pop_front();
         }
         del_p->reference_decrement();
     }
@@ -1910,7 +1912,7 @@ bool
 sc_simcontext::blood_run_update_phase( bool empty_eval_phase ) noexcept
 {
     try {
-        if ( SC_UNLIKELY_( !m_collectable->empty() ) ) {
+        if ( SC_UNLIKELY_( ext()->has_collectables.load( std::memory_order_relaxed ) ) ) {
             do_collect_processes();
         }
         if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) sched_profiler()->on_update_begin();
@@ -2074,6 +2076,10 @@ sc_simcontext::preempt_with( sc_method_handle method_h )
 	sc_tl_curr_proc_info = caller_info;
 	sc_tl_current_writer =
 	  (m_write_check != SC_SIGNAL_WRITE_CHECK_DISABLE_) ? caller_info.process_handle : 0;
+	if ( SC_LIKELY_( !g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
+	    m_curr_proc_info = caller_info;
+	    m_current_writer = sc_tl_current_writer;
+	}
     }
 }
 
