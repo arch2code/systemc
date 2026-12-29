@@ -188,6 +188,7 @@ class SC_API sc_simcontext
     friend class sc_prim_channel;
     friend class sc_cthread_process;
     friend class sc_thread_process;
+    friend class sc_blood_bridge;
     friend SC_API sc_dt::uint64 sc_delta_count();
     friend SC_API const std::vector<sc_event*>& sc_get_top_level_events(
         const sc_simcontext* simc_p);
@@ -379,6 +380,11 @@ private:
     void do_timestep( const sc_time& );
     void mark_to_collect_process( sc_process_b* zombie_p );
     void do_collect_processes();
+
+    int32_t blood_run_method( sc_method_handle method_h ) noexcept;
+    int32_t blood_run_thread( sc_thread_handle thread_h ) noexcept;
+    bool    blood_run_update_phase( bool empty_eval_phase ) noexcept;
+    int32_t blood_delta_hook( uint32_t kind, uint64_t arg ) noexcept;
 
     sc_method_handle remove_process( sc_method_handle );
     sc_thread_handle remove_process( sc_thread_handle );
@@ -678,20 +684,8 @@ sc_simcontext::get_error()
     return m_error.load(std::memory_order_acquire) != NULL;
 }
 
-inline
-int
-sc_simcontext::add_delta_event( sc_event* e )
-{
-    m_delta_events.push_back( e );
-    return static_cast<int>( m_delta_events.size() - 1 );
-}
-
-inline
-void
-sc_simcontext::add_timed_event( sc_event_timed* et )
-{
-    m_timed_events->insert( et );
-}
+// add_delta_event and add_timed_event are defined out-of-line in
+// sc_simcontext.cpp so the Blood scheduler toggle remains private to libsystemc.
 
 // ----------------------------------------------------------------------------
 

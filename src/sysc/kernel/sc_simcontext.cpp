@@ -514,6 +514,15 @@ sc_simcontext::active_object()
 inline void
 sc_simcontext::crunch( bool once )
 {
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    if ( m_blood_bridge ) {
+        m_blood_bridge->crunch( once );
+        this->reset_curr_proc();
+        do_collect_processes();
+        if( sc_report* err_p = m_error.load(std::memory_order_acquire) ) throw *err_p;
+        return;
+    }
+#endif
 #ifdef DEBUG_SYSTEMC
     int num_deltas = 0;  // number of delta cycles
 #endif
@@ -780,6 +789,11 @@ sc_simcontext::prepare_to_simulate()
 
     set_simulation_status(SC_RUNNING);
     m_ready_to_simulate = true;
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    if ( m_blood_bridge ) {
+        m_blood_bridge->clear_runnables();
+    } else
+#endif
     m_runnable->init();
 
     // update phase
@@ -844,6 +858,11 @@ sc_simcontext::prepare_to_simulate()
 
     // process delta notifications
 
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    if ( m_blood_bridge ) {
+        m_blood_bridge->drain_delta_events();
+    } else
+#endif
     if( ( size = m_delta_events.size() ) != 0 ) {
         sc_event** l_delta_events = &m_delta_events[0];
         int i = size - 1;
@@ -857,7 +876,13 @@ sc_simcontext::prepare_to_simulate()
 void
 sc_simcontext::initial_crunch( bool no_crunch )
 {
-    if( no_crunch || m_runnable->is_empty() ) {
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    bool runnable_empty = m_blood_bridge ? m_blood_bridge->runnable_is_empty()
+                                         : m_runnable->is_empty();
+#else
+    bool runnable_empty = m_runnable->is_empty();
+#endif
+    if( no_crunch || runnable_empty ) {
         return;
     }
 
@@ -982,6 +1007,11 @@ sc_simcontext::simulate( const sc_time& duration )
 
 	    // PROCESS TIMED NOTIFICATIONS AT THE CURRENT TIME
 
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+	    if ( m_blood_bridge ) {
+		m_blood_bridge->trigger_timed_events_at( t );
+	    } else
+#endif
 	    do {
 		sc_event_timed* et = m_timed_events->extract_top();
 		sc_event* e = et->event();
@@ -992,7 +1022,11 @@ sc_simcontext::simulate( const sc_time& duration )
 	    } while( m_timed_events->size() &&
 		     m_timed_events->top()->notify_time() == t );
 
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+	} while( m_blood_bridge ? m_blood_bridge->runnable_is_empty() : m_runnable->is_empty() );
+#else
 	} while( m_runnable->is_empty() );
+#endif
     } while ( t < until_t ); // hold off on the delta for the until_t time.
 
 exit_time:  // final simulation time update, if needed
@@ -1079,7 +1113,14 @@ sc_simcontext::stop()
         }
         return;
     }
-    if ( stop_mode == SC_STOP_IMMEDIATE ) m_runnable->init();
+    if ( stop_mode == SC_STOP_IMMEDIATE ) {
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+        if ( m_blood_bridge ) {
+            m_blood_bridge->clear_runnables();
+        } else
+#endif
+        m_runnable->init();
+    }
     m_forced_stop = true;
     if ( !m_in_simulator_control  )
     {
@@ -1415,6 +1456,14 @@ sc_simcontext::is_running() const
 bool
 sc_simcontext::next_time( sc_time& result ) const
 {
+    if ( m_suspend && !m_unsuspendable ) {
+        return false;
+    }
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    if ( m_blood_bridge ) {
+        return m_blood_bridge->next_time( result );
+    }
+#endif
     while( m_timed_events->size()
            && ( !m_suspend ||  m_unsuspendable )
          ) {
@@ -1428,9 +1477,39 @@ sc_simcontext::next_time( sc_time& result ) const
     return false;
 }
 
+int
+sc_simcontext::add_delta_event( sc_event* e )
+{
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    if ( m_blood_bridge ) {
+        return m_blood_bridge->add_delta_event( e );
+    }
+#endif
+    m_delta_events.push_back( e );
+    return static_cast<int>( m_delta_events.size() - 1 );
+}
+
+void
+sc_simcontext::add_timed_event( sc_event_timed* et )
+{
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    if ( m_blood_bridge ) {
+        m_blood_bridge->add_timed_event( et );
+        return;
+    }
+#endif
+    m_timed_events->insert( et );
+}
+
 void
 sc_simcontext::remove_delta_event( sc_event* e )
 {
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    if ( m_blood_bridge ) {
+        m_blood_bridge->remove_delta_event( e );
+        return;
+    }
+#endif
     int i = e->m_delta_event_index;
     int j = m_delta_events.size() - 1;
     sc_assert( i >= 0 && i <= j );
@@ -1441,6 +1520,102 @@ sc_simcontext::remove_delta_event( sc_event* e )
     }
     m_delta_events.pop_back();
     e->m_delta_event_index = -1;
+}
+
+int32_t
+sc_simcontext::blood_run_method( sc_method_handle method_h ) noexcept
+{
+    method_h->set_next_runnable( nullptr );
+    set_curr_proc( static_cast<sc_process_b*>( method_h ) );
+    if ( m_sched_profiler ) m_sched_profiler->on_method_begin( method_h );
+    bool ok = method_h->run_process();
+    if ( m_sched_profiler ) m_sched_profiler->on_method_end( method_h );
+    reset_curr_proc();
+    return ok ? 0 : 1;
+}
+
+int32_t
+sc_simcontext::blood_run_thread( sc_thread_handle thread_h ) noexcept
+{
+    thread_h->set_next_runnable( nullptr );
+    if ( thread_h->m_cor_p == nullptr ) {
+        return 3; // skipped (no coroutine)
+    }
+    set_curr_proc( static_cast<sc_process_b*>( thread_h ) );
+    if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( thread_h );
+    m_cor_pkg->yield( thread_h->m_cor_p );
+    if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( nullptr );
+    reset_curr_proc();
+    return m_error.load( std::memory_order_acquire ) ? 1 : 0;
+}
+
+bool
+sc_simcontext::blood_run_update_phase( bool empty_eval_phase ) noexcept
+{
+    try {
+        do_collect_processes();
+        if ( m_sched_profiler ) m_sched_profiler->on_update_begin();
+        m_execution_phase = phase_update;
+        if ( !empty_eval_phase ) {
+            m_change_stamp++;
+        }
+        m_prim_channel_registry->perform_update();
+        SC_DO_STAGE_CALLBACK_(update_done); // SC_POST_UPDATE
+        if ( m_sched_profiler ) m_sched_profiler->on_update_end();
+        m_execution_phase = phase_notify;
+#if SC_SIMCONTEXT_TRACING_
+        if ( m_something_to_trace ) {
+            trace_cycle( /* delta cycle? */ true );
+        }
+#endif
+        return m_forced_stop.load( std::memory_order_acquire );
+    } catch (...) {
+        set_error( sc_handle_exception() );
+        return true;
+    }
+}
+
+int32_t
+sc_simcontext::blood_delta_hook( uint32_t kind, uint64_t arg ) noexcept
+{
+    switch ( kind ) {
+    case 0u: // HOOK_DELTA_BEGIN
+        m_execution_phase = phase_evaluate;
+        if ( m_sched_profiler ) {
+            m_sched_profiler->on_delta_begin();
+            m_sched_profiler->on_eval_begin();
+        }
+        return 0;
+    case 1u: // HOOK_EVAL_END
+        reset_curr_proc();
+        if ( m_sched_profiler ) m_sched_profiler->on_eval_end();
+        return 0;
+    case 2u: // HOOK_NOTIFY_BEGIN
+        if ( m_sched_profiler ) m_sched_profiler->on_notify_begin( static_cast<std::size_t>(arg) );
+        return 0;
+    case 3u: // HOOK_DELTA_END
+        if ( arg == 0u ) {
+            m_delta_count++;
+        }
+        if ( m_sched_profiler ) {
+            m_sched_profiler->on_notify_end();
+            m_sched_profiler->on_delta_end( arg != 0u );
+        }
+        return m_paused.load( std::memory_order_acquire ) ? 8 : 0;
+    case 4u: // HOOK_CHECK_STATUS
+    {
+        int32_t flags = 0;
+        if ( m_error.load( std::memory_order_acquire ) != nullptr ) flags |= 1;
+        if ( m_forced_stop.load( std::memory_order_acquire ) ) {
+            flags |= 4;
+            if ( stop_mode == SC_STOP_IMMEDIATE ) flags |= 2;
+        }
+        if ( m_paused.load( std::memory_order_acquire ) ) flags |= 8;
+        return flags;
+    }
+    default:
+        return 0;
+    }
 }
 
 // +----------------------------------------------------------------------------
@@ -1669,6 +1844,13 @@ sc_get_curr_process_handle()
 bool
 sc_simcontext::pending_activity_at_current_time() const
 {
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    if ( m_blood_bridge ) {
+        return m_blood_bridge->delta_events_pending() ||
+               !m_blood_bridge->runnable_is_empty() ||
+               m_prim_channel_registry->pending_updates();
+    }
+#endif
     return ( m_delta_events.size() != 0) ||
            ( m_runnable->is_initialized() && !m_runnable->is_empty() ) ||
            m_prim_channel_registry->pending_updates();
@@ -1759,7 +1941,12 @@ sc_start( const sc_time& duration, sc_starvation_policy p )
     }
 
     if ( context_p->m_prim_channel_registry->pending_updates()
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+         || ( context_p->m_blood_bridge ? context_p->m_blood_bridge->delta_events_pending()
+                                        : ! context_p->m_delta_events.empty() ) )
+#else
          || ! context_p->m_delta_events.empty() )
+#endif
         init_delta_or_pending_updates = true;
 
     // If the simulation status is good perform the simulation:

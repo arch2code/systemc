@@ -258,6 +258,7 @@ class SC_API sc_event
     friend class sc_event_list;
     friend class sc_event_timed;
     friend class sc_simcontext;
+    friend class sc_blood_bridge;
     friend class sc_object_host;
     friend class sc_process_b;
     friend class sc_process_handle;
@@ -366,6 +367,7 @@ class SC_API sc_event_timed
 {
     friend class sc_event;
     friend class sc_simcontext;
+    friend class sc_blood_bridge;
 
     friend SC_API int sc_notify_time_compare( const void*, const void* );
 

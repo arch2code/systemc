@@ -104,6 +104,7 @@ class sc_thread_process : public sc_process_b {
     friend class sc_process_table;
     friend class sc_simcontext;
     friend class sc_runnable;
+    friend class sc_blood_bridge;
     friend sc_cor* get_cor_pointer( sc_process_b* process_p );
 
     friend SC_API void wait( int, sc_simcontext* );

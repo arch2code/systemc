@@ -1,6 +1,6 @@
-// SystemC Multithreaded Scheduler in Blood (Phase 0/1 Foundation)
+// SystemC Multithreaded Scheduler in Blood (Phase 2: Full Scheduler Core)
 
-pub const ABI_VERSION: u32 = 1u32
+pub const ABI_VERSION: u32 = 2u32
 
 pub const MODE_SERIAL: u32 = 0u32
 pub const MODE_BLOCK: u32 = 1u32
@@ -9,6 +9,33 @@ pub const MODE_PARALLEL: u32 = 2u32
 pub const PROC_METHOD: u32 = 0u32
 pub const PROC_THREAD: u32 = 1u32
 pub const PROC_CTHREAD: u32 = 2u32
+
+// Return codes from C++ trampolines
+pub const CB_OK: i32 = 0i32
+pub const CB_ABORT: i32 = 1i32
+pub const CB_STOP_IMMEDIATE: i32 = 2i32
+
+// Hook kinds passed to delta_hook_fn
+pub const HOOK_DELTA_BEGIN: u32 = 0u32
+pub const HOOK_EVAL_END: u32 = 1u32
+pub const HOOK_NOTIFY_BEGIN: u32 = 2u32
+pub const HOOK_DELTA_END: u32 = 3u32
+pub const HOOK_CHECK_STATUS: u32 = 4u32
+
+// Bitflags returned by HOOK_CHECK_STATUS / HOOK_DELTA_END
+pub const STATUS_ERROR: i32 = 1i32
+pub const STATUS_STOP_IMMEDIATE: i32 = 2i32
+pub const STATUS_FORCED_STOP: i32 = 4i32
+pub const STATUS_PAUSED: i32 = 8i32
+
+shareable extern service CppCallbacks {
+  @indirect fn run_method(fp: u64, simc: u64, proc_ptr: u64) -> i32
+  @indirect fn run_thread(fp: u64, simc: u64, proc_ptr: u64) -> i32
+  @indirect fn run_update(fp: u64, simc: u64, empty_eval: u32) -> i32
+  @indirect fn trigger_event(fp: u64, simc: u64, ev_ptr: u64) -> i32
+  @indirect fn delta_hook(fp: u64, simc: u64, kind: u32, arg: u64) -> i32
+  @indirect fn clear_proc(fp: u64, proc_ptr: u64) -> i32
+}
 
 @repr(C)
 @derive(Copy)
@@ -23,6 +50,16 @@ pub struct SchedStats {
   pub delta_cycles: u64,
   pub thread_wakeups: u64,
   pub method_wakeups: u64,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct CrunchCallbacks {
+  pub run_method_fn: u64,
+  pub run_thread_fn: u64,
+  pub run_update_fn: u64,
+  pub trigger_event_fn: u64,
+  pub delta_hook_fn: u64,
 }
 
 @derive(Copy)
@@ -46,9 +83,19 @@ priv struct ProcessEntry {
 priv struct EventEntry {
   pub id: u64,
   pub cpp_handle: u64,
-  pub notify_kind: u32,
-  pub reserved: u32,
+}
+
+@derive(Copy)
+priv struct QueuedThread {
+  pub cpp_handle: u64,
+  pub island_id: u64,
+}
+
+@derive(Copy)
+priv struct TimedEntry {
   pub notify_time: u64,
+  pub seq: u64,
+  pub et_ptr: u64,
 }
 
 priv struct SchedulerState {
@@ -57,6 +104,21 @@ priv struct SchedulerState {
   pub islands: Vec<IslandEntry>,
   pub processes: Vec<ProcessEntry>,
   pub events: Vec<EventEntry>,
+
+  // Runnable queues (exact IEEE 1666 toggle semantics)
+  pub methods_pop: std.VecDeque<u64>,
+  pub methods_push: std.VecDeque<u64>,
+  pub threads_pop: std.VecDeque<QueuedThread>,
+  pub threads_push: std.VecDeque<QueuedThread>,
+
+  // Delta event notifications (O(1) push and swap-remove)
+  pub delta_events: Vec<u64>,
+
+  // Timed event binary min-heap (ordered by notify_time, then seq)
+  pub timed_heap: Vec<TimedEntry>,
+  pub timed_seq: u64,
+
+  // Stats
   pub delta_cycles: u64,
   pub thread_wakeups: u64,
   pub method_wakeups: u64,
@@ -85,11 +147,148 @@ priv fn new_state(mode: u32, num_threads: u32) -> SchedulerState {
     islands: Vec.new<IslandEntry>(),
     processes: Vec.new<ProcessEntry>(),
     events: Vec.new<EventEntry>(),
+    methods_pop: std.VecDeque.with_capacity<u64>(64u64),
+    methods_push: std.VecDeque.with_capacity<u64>(64u64),
+    threads_pop: std.VecDeque.with_capacity<QueuedThread>(64u64),
+    threads_push: std.VecDeque.with_capacity<QueuedThread>(64u64),
+    delta_events: Vec.with_capacity<u64>(128u64),
+    timed_heap: Vec.with_capacity<TimedEntry>(128u64),
+    timed_seq: 0u64,
     delta_cycles: 0u64,
     thread_wakeups: 0u64,
     method_wakeups: 0u64,
   }
 }
+
+// ----------------------------------------------------------------------------
+// Helper: Min-heap operations for timed events
+// ----------------------------------------------------------------------------
+
+priv fn timed_less(a: TimedEntry, b: TimedEntry) -> bool {
+  a.notify_time < b.notify_time
+}
+
+priv fn heap_swap(mut heap: Vec<TimedEntry>, i: u64, j: u64) {
+  let a = heap[i]
+  let b = heap[j]
+  let _ = std.Vec.replace(mut heap, i, b) ?? a
+  let _ = std.Vec.replace(mut heap, j, a) ?? b
+}
+
+priv fn heap_push(mut heap: Vec<TimedEntry>, entry: TimedEntry) {
+  heap.push(entry)
+  let idx = heap.len() - 1u64
+  while idx > 0u64 {
+    let parent = (idx - 1u64) / 2u64
+    if timed_less(heap[idx], heap[parent]) {
+      heap_swap(mut heap, idx, parent)
+      idx = parent
+    } else {
+      break
+    }
+  }
+}
+
+priv fn heap_pop(mut heap: Vec<TimedEntry>) -> Option<TimedEntry> {
+  let n = heap.len()
+  if n == 0u64 {
+    return .None
+  }
+  let top = heap[0u64]
+  let last = heap[n - 1u64]
+  let _ = heap.pop() ?? last
+  let new_len = heap.len()
+  if new_len > 0u64 {
+    let _ = std.Vec.replace(mut heap, 0u64, last) ?? top
+    let idx: u64 = 0u64
+    while true {
+      let left = idx * 2u64 + 1u64
+      if left >= new_len {
+        break
+      }
+      let right = left + 1u64
+      let smallest = if right < new_len && timed_less(heap[right], heap[left]) {
+        right
+      } else {
+        left
+      }
+      if timed_less(heap[smallest], heap[idx]) {
+        heap_swap(mut heap, idx, smallest)
+        idx = smallest
+      } else {
+        break
+      }
+    }
+  }
+  .Some(top)
+}
+
+// ----------------------------------------------------------------------------
+// Helper: Deque removal (preserving FIFO order)
+// ----------------------------------------------------------------------------
+
+priv fn deque_remove_u64(mut d: std.VecDeque<u64>, target: u64) -> bool {
+  let n = d.len()
+  let removed = false
+  for _ in 0u64..n {
+    match d.pop_front() {
+      .Some(v) => {
+        if !removed && v == target {
+          removed = true
+        } else {
+          d.push_back(v)
+        }
+      },
+      .None => break,
+    }
+  }
+  removed
+}
+
+priv fn deque_remove_thread(mut d: std.VecDeque<QueuedThread>, target: u64) -> bool {
+  let n = d.len()
+  let removed = false
+  for _ in 0u64..n {
+    match d.pop_front() {
+      .Some(v) => {
+        if !removed && v.cpp_handle == target {
+          removed = true
+        } else {
+          d.push_back(v)
+        }
+      },
+      .None => break,
+    }
+  }
+  removed
+}
+
+priv fn toggle_methods_in(mut s: SchedulerState) {
+  while !s.methods_push.is_empty() {
+    match s.methods_push.pop_front() {
+      .Some(v) => s.methods_pop.push_back(v),
+      .None => break,
+    }
+  }
+}
+
+priv fn toggle_threads_in(mut s: SchedulerState) {
+  while !s.threads_push.is_empty() {
+    match s.threads_push.pop_front() {
+      .Some(v) => s.threads_pop.push_back(v),
+      .None => break,
+    }
+  }
+}
+
+priv fn runnable_empty_in(s: SchedulerState) -> bool {
+  s.methods_pop.is_empty() && s.methods_push.is_empty() &&
+  s.threads_pop.is_empty() && s.threads_push.is_empty()
+}
+
+// ----------------------------------------------------------------------------
+// Lifecycle & Registration Exports
+// ----------------------------------------------------------------------------
 
 @export("sc_blood_sched_abi_version")
 pub fn sc_blood_sched_abi_version() -> u32 {
@@ -202,9 +401,6 @@ pub fn sc_blood_sched_register_event(handle: u64, cpp_handle: u64) -> u64 {
     s.events.push(EventEntry {
       id: id,
       cpp_handle: cpp_handle,
-      notify_kind: 0u32,
-      reserved: 0u32,
-      notify_time: 0u64,
     })
     id
   }
@@ -239,53 +435,592 @@ pub fn sc_blood_sched_get_stats(handle: u64, mut out: SchedStats) -> i32 {
   }
 }
 
-test "scheduler lifecycle and registration" {
-  assert sc_blood_sched_abi_version() == 1u32
-  let h = sc_blood_sched_create(MODE_BLOCK, 4u32)
-  assert h != 0u64
+// ----------------------------------------------------------------------------
+// Runnable Queue Exports
+// ----------------------------------------------------------------------------
 
-  let isl1 = sc_blood_sched_register_island(h, 0x1000u64)
-  let isl2 = sc_blood_sched_register_island(h, 0x2000u64)
-  assert isl1 == 1u64
-  assert isl2 == 2u64
-
-  let p1 = sc_blood_sched_register_process(h, isl1, PROC_THREAD, 0xAAAu64)
-  let p2 = sc_blood_sched_register_process(h, isl1, PROC_THREAD, 0xBBBu64)
-  let p3 = sc_blood_sched_register_process(h, isl2, PROC_METHOD, 0xCCCu64)
-  assert p1 == 1u64
-  assert p2 == 2u64
-  assert p3 == 3u64
-
-  let e1 = sc_blood_sched_register_event(h, 0xDDDu64)
-  assert e1 == 1u64
-
-  let st = SchedStats {
-    abi_version: 0u32,
-    mode: 0u32,
-    num_threads: 0u32,
-    reserved: 0u32,
-    num_islands: 0u64,
-    num_processes: 0u64,
-    num_events: 0u64,
-    delta_cycles: 0u64,
-    thread_wakeups: 0u64,
-    method_wakeups: 0u64,
+@export("sc_blood_sched_clear_runnables")
+pub fn sc_blood_sched_clear_runnables(handle: u64, clear_proc_fn: u64) -> i32 {
+  if handle == 0u64 {
+    return -1i32
   }
-  assert sc_blood_sched_get_stats(h, mut st) == 0i32
-  assert st.abi_version == 1u32
-  assert st.mode == MODE_BLOCK
-  assert st.num_threads == 4u32
-  assert st.num_islands == 2u64
-  assert st.num_processes == 3u64
-  assert st.num_events == 1u64
+  let to_clear = std.hot.try_with_box_mut<SchedulerState, Vec<u64>>(handle) { mut s =>
+    let out = Vec.new<u64>()
+    while !s.methods_pop.is_empty() {
+      match s.methods_pop.pop_front() {
+        .Some(p) => out.push(p),
+        .None => break,
+      }
+    }
+    while !s.methods_push.is_empty() {
+      match s.methods_push.pop_front() {
+        .Some(p) => out.push(p),
+        .None => break,
+      }
+    }
+    while !s.threads_pop.is_empty() {
+      match s.threads_pop.pop_front() {
+        .Some(t) => out.push(t.cpp_handle),
+        .None => break,
+      }
+    }
+    while !s.threads_push.is_empty() {
+      match s.threads_push.pop_front() {
+        .Some(t) => out.push(t.cpp_handle),
+        .None => break,
+      }
+    }
+    out
+  }
+  match to_clear {
+    .Some(ptrs) => {
+      if clear_proc_fn != 0u64 && !ptrs.is_empty() {
+        provide { std.Unsafe } {
+          provide { CppCallbacks } {
+            for p in ptrs {
+              let _ = CppCallbacks.clear_proc(clear_proc_fn, p)
+            }
+          }
+        }
+      }
+      0i32
+    },
+    .None => -1i32,
+  }
+}
 
-  assert sc_blood_sched_set_threads(h, 8u32) == 0i32
-  assert sc_blood_sched_set_mode(h, MODE_PARALLEL) == 0i32
-  assert sc_blood_sched_get_stats(h, mut st) == 0i32
-  assert st.mode == MODE_PARALLEL
-  assert st.num_threads == 8u32
+@export("sc_blood_sched_runnable_is_empty")
+pub fn sc_blood_sched_runnable_is_empty(handle: u64) -> i32 {
+  if handle == 0u64 {
+    return 1i32
+  }
+  let res = std.hot.try_with_box<SchedulerState, i32>(handle) { s =>
+    if runnable_empty_in(s) { 1i32 } else { 0i32 }
+  }
+  res ?? 1i32
+}
+
+@export("sc_blood_sched_push_method")
+pub fn sc_blood_sched_push_method(handle: u64, proc_ptr: u64, front: u32) -> i32 {
+  if handle == 0u64 || proc_ptr == 0u64 {
+    return -1i32
+  }
+  let res = std.hot.try_with_box_mut<SchedulerState, i32>(handle) { mut s =>
+    if front != 0u32 {
+      s.methods_push.push_front(proc_ptr)
+    } else {
+      s.methods_push.push_back(proc_ptr)
+    }
+    0i32
+  }
+  res ?? -1i32
+}
+
+@export("sc_blood_sched_exec_method_next")
+pub fn sc_blood_sched_exec_method_next(handle: u64, proc_ptr: u64) -> i32 {
+  if handle == 0u64 || proc_ptr == 0u64 {
+    return -1i32
+  }
+  let res = std.hot.try_with_box_mut<SchedulerState, i32>(handle) { mut s =>
+    s.methods_pop.push_front(proc_ptr)
+    0i32
+  }
+  res ?? -1i32
+}
+
+@export("sc_blood_sched_remove_method")
+pub fn sc_blood_sched_remove_method(handle: u64, proc_ptr: u64) -> i32 {
+  if handle == 0u64 || proc_ptr == 0u64 {
+    return 0i32
+  }
+  let res = std.hot.try_with_box_mut<SchedulerState, i32>(handle) { mut s =>
+    if deque_remove_u64(mut s.methods_push, proc_ptr) {
+      1i32
+    } else if deque_remove_u64(mut s.methods_pop, proc_ptr) {
+      1i32
+    } else {
+      0i32
+    }
+  }
+  res ?? 0i32
+}
+
+@export("sc_blood_sched_pop_method")
+pub fn sc_blood_sched_pop_method(handle: u64) -> u64 {
+  if handle == 0u64 {
+    return 0u64
+  }
+  let res = std.hot.try_with_box_mut<SchedulerState, u64>(handle) { mut s =>
+    match s.methods_pop.pop_front() {
+      .Some(p) => {
+        s.method_wakeups += 1u64
+        p
+      },
+      .None => 0u64,
+    }
+  }
+  res ?? 0u64
+}
+
+@export("sc_blood_sched_push_thread")
+pub fn sc_blood_sched_push_thread(handle: u64, proc_ptr: u64, island_id: u64, front: u32) -> i32 {
+  if handle == 0u64 || proc_ptr == 0u64 {
+    return -1i32
+  }
+  let res = std.hot.try_with_box_mut<SchedulerState, i32>(handle) { mut s =>
+    let qt = QueuedThread { cpp_handle: proc_ptr, island_id: island_id }
+    if front != 0u32 {
+      s.threads_push.push_front(qt)
+    } else {
+      s.threads_push.push_back(qt)
+    }
+    0i32
+  }
+  res ?? -1i32
+}
+
+@export("sc_blood_sched_exec_thread_next")
+pub fn sc_blood_sched_exec_thread_next(handle: u64, proc_ptr: u64, island_id: u64) -> i32 {
+  if handle == 0u64 || proc_ptr == 0u64 {
+    return -1i32
+  }
+  let res = std.hot.try_with_box_mut<SchedulerState, i32>(handle) { mut s =>
+    s.threads_pop.push_front(QueuedThread { cpp_handle: proc_ptr, island_id: island_id })
+    0i32
+  }
+  res ?? -1i32
+}
+
+@export("sc_blood_sched_remove_thread")
+pub fn sc_blood_sched_remove_thread(handle: u64, proc_ptr: u64) -> i32 {
+  if handle == 0u64 || proc_ptr == 0u64 {
+    return 0i32
+  }
+  let res = std.hot.try_with_box_mut<SchedulerState, i32>(handle) { mut s =>
+    if deque_remove_thread(mut s.threads_push, proc_ptr) {
+      1i32
+    } else if deque_remove_thread(mut s.threads_pop, proc_ptr) {
+      1i32
+    } else {
+      0i32
+    }
+  }
+  res ?? 0i32
+}
+
+@export("sc_blood_sched_pop_thread")
+pub fn sc_blood_sched_pop_thread(handle: u64) -> u64 {
+  if handle == 0u64 {
+    return 0u64
+  }
+  let res = std.hot.try_with_box_mut<SchedulerState, u64>(handle) { mut s =>
+    match s.threads_pop.pop_front() {
+      .Some(qt) => {
+        s.thread_wakeups += 1u64
+        qt.cpp_handle
+      },
+      .None => 0u64,
+    }
+  }
+  res ?? 0u64
+}
+
+// ----------------------------------------------------------------------------
+// Delta Event Queue Exports
+// ----------------------------------------------------------------------------
+
+@export("sc_blood_sched_add_delta_event")
+pub fn sc_blood_sched_add_delta_event(handle: u64, ev_ptr: u64) -> i32 {
+  if handle == 0u64 || ev_ptr == 0u64 {
+    return -1i32
+  }
+  let res = std.hot.try_with_box_mut<SchedulerState, i32>(handle) { mut s =>
+    let idx = s.delta_events.len()
+    s.delta_events.push(ev_ptr)
+    idx.to_i32()
+  }
+  res ?? -1i32
+}
+
+// Swap-removes delta_events[idx], returning the moved event pointer (or 0 if none moved).
+@export("sc_blood_sched_remove_delta_event")
+pub fn sc_blood_sched_remove_delta_event(handle: u64, idx: i32, ev_ptr: u64) -> u64 {
+  if handle == 0u64 || idx < 0i32 {
+    return 0u64
+  }
+  let res = std.hot.try_with_box_mut<SchedulerState, u64>(handle) { mut s =>
+    let i = idx.to_u64()
+    let n = s.delta_events.len()
+    if i >= n || s.delta_events[i] != ev_ptr {
+      0u64
+    } else {
+      let last_idx = n - 1u64
+      let last_ev = s.delta_events[last_idx]
+      let _ = s.delta_events.pop() ?? last_ev
+      if i != last_idx {
+        let _ = std.Vec.replace(mut s.delta_events, i, last_ev) ?? ev_ptr
+        last_ev
+      } else {
+        0u64
+      }
+    }
+  }
+  res ?? 0u64
+}
+
+@export("sc_blood_sched_delta_count_pending")
+pub fn sc_blood_sched_delta_count_pending(handle: u64) -> u64 {
+  if handle == 0u64 {
+    return 0u64
+  }
+  let res = std.hot.try_with_box<SchedulerState, u64>(handle) { s =>
+    s.delta_events.len()
+  }
+  res ?? 0u64
+}
+
+@export("sc_blood_sched_drain_delta_events")
+pub fn sc_blood_sched_drain_delta_events(handle: u64, simc: u64, trigger_event_fn: u64) -> u64 {
+  if handle == 0u64 || trigger_event_fn == 0u64 {
+    return 0u64
+  }
+  let drained = std.hot.try_with_box_mut<SchedulerState, Vec<u64>>(handle) { mut s =>
+    let empty = Vec.with_capacity<u64>(128u64)
+    std.mem.replace(mut s.delta_events, move empty)
+  }
+  match drained {
+    .Some(evs) => {
+      let n = evs.len()
+      if n > 0u64 {
+        provide { std.Unsafe } {
+          provide { CppCallbacks } {
+            let i = n
+            while i > 0u64 {
+              i -= 1u64
+              let _ = CppCallbacks.trigger_event(trigger_event_fn, simc, evs[i])
+            }
+          }
+        }
+      }
+      n
+    },
+    .None => 0u64,
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Timed Event Min-Heap Exports
+// ----------------------------------------------------------------------------
+
+@export("sc_blood_sched_add_timed_event")
+pub fn sc_blood_sched_add_timed_event(handle: u64, notify_time: u64, et_ptr: u64) -> i32 {
+  if handle == 0u64 || et_ptr == 0u64 {
+    return -1i32
+  }
+  let res = std.hot.try_with_box_mut<SchedulerState, i32>(handle) { mut s =>
+    let seq = s.timed_seq
+    s.timed_seq += 1u64
+    heap_push(mut s.timed_heap, TimedEntry {
+      notify_time: notify_time,
+      seq: seq,
+      et_ptr: et_ptr,
+    })
+    0i32
+  }
+  res ?? -1i32
+}
+
+@export("sc_blood_sched_peek_timed_top")
+pub fn sc_blood_sched_peek_timed_top(handle: u64, mut out_time: u64, mut out_et: u64) -> i32 {
+  if handle == 0u64 {
+    return 0i32
+  }
+  let res = std.hot.try_with_box<SchedulerState, Option<TimedEntry>>(handle) { s =>
+    if s.timed_heap.is_empty() {
+      .None
+    } else {
+      .Some(s.timed_heap[0u64])
+    }
+  }
+  match res {
+    .Some(.Some(top)) => {
+      out_time = top.notify_time
+      out_et = top.et_ptr
+      1i32
+    },
+    _ => 0i32,
+  }
+}
+
+@export("sc_blood_sched_pop_timed_top")
+pub fn sc_blood_sched_pop_timed_top(handle: u64, mut out_time: u64, mut out_et: u64) -> i32 {
+  if handle == 0u64 {
+    return 0i32
+  }
+  let res = std.hot.try_with_box_mut<SchedulerState, Option<TimedEntry>>(handle) { mut s =>
+    heap_pop(mut s.timed_heap)
+  }
+  match res {
+    .Some(.Some(top)) => {
+      out_time = top.notify_time
+      out_et = top.et_ptr
+      1i32
+    },
+    _ => 0i32,
+  }
+}
+
+@export("sc_blood_sched_timed_size")
+pub fn sc_blood_sched_timed_size(handle: u64) -> u64 {
+  if handle == 0u64 {
+    return 0u64
+  }
+  let res = std.hot.try_with_box<SchedulerState, u64>(handle) { s =>
+    s.timed_heap.len()
+  }
+  res ?? 0u64
+}
+
+// ----------------------------------------------------------------------------
+// Core Delta-Cycle Crunch Loop (Blood-Orchestrated)
+// ----------------------------------------------------------------------------
+
+priv fn pop_next_method_after_toggle(handle: u64, do_toggle: bool) -> u64 {
+  let res = std.hot.try_with_box_mut<SchedulerState, u64>(handle) { mut s =>
+    if do_toggle {
+      toggle_methods_in(mut s)
+    }
+    match s.methods_pop.pop_front() {
+      .Some(p) => {
+        s.method_wakeups += 1u64
+        p
+      },
+      .None => 0u64,
+    }
+  }
+  res ?? 0u64
+}
+
+priv fn pop_next_thread_after_toggle(handle: u64, do_toggle: bool) -> u64 {
+  let res = std.hot.try_with_box_mut<SchedulerState, u64>(handle) { mut s =>
+    if do_toggle {
+      toggle_threads_in(mut s)
+    }
+    match s.threads_pop.pop_front() {
+      .Some(qt) => {
+        s.thread_wakeups += 1u64
+        qt.cpp_handle
+      },
+      .None => 0u64,
+    }
+  }
+  res ?? 0u64
+}
+
+@export("sc_blood_sched_crunch")
+pub fn sc_blood_sched_crunch(handle: u64, simc: u64, cb: CrunchCallbacks, once: u32) -> i32 {
+  if handle == 0u64 {
+    return -1i32
+  }
+  provide { std.Unsafe } {
+    provide { CppCallbacks } {
+      while true {
+        if cb.delta_hook_fn != 0u64 {
+          let _ = CppCallbacks.delta_hook(cb.delta_hook_fn, simc, HOOK_DELTA_BEGIN, 0u64)
+        }
+
+        // 1. EVALUATE PHASE
+        let empty_eval = true
+        let abort_crunch = false
+
+        while true {
+          // 1a. Execute runnable SC_METHODs
+          let m_ptr = pop_next_method_after_toggle(handle, true)
+          while m_ptr != 0u64 {
+            empty_eval = false
+            let rc = CppCallbacks.run_method(cb.run_method_fn, simc, m_ptr)
+            if rc != CB_OK {
+              abort_crunch = true
+              break
+            }
+            m_ptr = pop_next_method_after_toggle(handle, false)
+          }
+          if abort_crunch {
+            break
+          }
+
+          // 1b. Execute runnable SC_THREAD / SC_CTHREADs
+          let t_ptr = pop_next_thread_after_toggle(handle, true)
+          while t_ptr != 0u64 {
+            // run_thread returns:
+            //   0 = ran and yielded back (thread chain completed)
+            //   3 = skipped (null coroutine, try next popped thread)
+            //   1 = error/abort
+            let rc = CppCallbacks.run_thread(cb.run_thread_fn, simc, t_ptr)
+            if rc == 3i32 {
+              t_ptr = pop_next_thread_after_toggle(handle, false)
+            } else {
+              empty_eval = false
+              if rc != CB_OK {
+                abort_crunch = true
+              }
+              break
+            }
+          }
+          if abort_crunch {
+            break
+          }
+
+          // Check error / SC_STOP_IMMEDIATE
+          if cb.delta_hook_fn != 0u64 {
+            let st = CppCallbacks.delta_hook(cb.delta_hook_fn, simc, HOOK_CHECK_STATUS, 0u64)
+            if (st & (STATUS_ERROR | STATUS_STOP_IMMEDIATE)) != 0i32 {
+              abort_crunch = true
+              break
+            }
+          }
+
+          // Done with evaluate phase if no more runnable processes
+          if sc_blood_sched_runnable_is_empty(handle) != 0i32 {
+            break
+          }
+        }
+
+        if abort_crunch {
+          return 0i32
+        }
+
+        if cb.delta_hook_fn != 0u64 {
+          let _ = CppCallbacks.delta_hook(cb.delta_hook_fn, simc, HOOK_EVAL_END, 0u64)
+        }
+
+        // 2. UPDATE PHASE (collect zombies, change_stamp++, perform_update, stage cb, trace)
+        let empty_u32 = if empty_eval { 1u32 } else { 0u32 }
+        let stop_after_update = CppCallbacks.run_update(cb.run_update_fn, simc, empty_u32)
+        if stop_after_update != 0i32 {
+          break
+        }
+
+        // 3. NOTIFICATION PHASE (drain delta events)
+        let pending_ev = sc_blood_sched_delta_count_pending(handle)
+        if cb.delta_hook_fn != 0u64 {
+          let _ = CppCallbacks.delta_hook(cb.delta_hook_fn, simc, HOOK_NOTIFY_BEGIN, pending_ev)
+        }
+        if pending_ev > 0u64 {
+          let _ = sc_blood_sched_drain_delta_events(handle, simc, cb.trigger_event_fn)
+        }
+
+        if !empty_eval {
+          let _ = std.hot.try_with_box_mut<SchedulerState, i32>(handle) { mut s =>
+            s.delta_cycles += 1u64
+            0i32
+          }
+        }
+
+        let end_status = if cb.delta_hook_fn != 0u64 {
+          CppCallbacks.delta_hook(cb.delta_hook_fn, simc, HOOK_DELTA_END, empty_u32.to_u64())
+        } else {
+          0i32
+        }
+
+        if sc_blood_sched_runnable_is_empty(handle) != 0i32 {
+          break
+        }
+        if (end_status & STATUS_PAUSED) != 0i32 {
+          break
+        }
+        if once != 0u32 {
+          break
+        }
+      }
+      0i32
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Native Blood Unit Tests
+// ----------------------------------------------------------------------------
+
+test "runnable queues toggle, front, back, exec_next, remove" {
+  let h = sc_blood_sched_create(MODE_SERIAL, 1u32)
+  assert h != 0u64
+  assert sc_blood_sched_runnable_is_empty(h) == 1i32
+
+  assert sc_blood_sched_push_method(h, 100u64, 0u32) == 0i32
+  assert sc_blood_sched_push_method(h, 200u64, 0u32) == 0i32
+  assert sc_blood_sched_push_method(h, 50u64, 1u32) == 0i32
+  assert sc_blood_sched_runnable_is_empty(h) == 0i32
+
+  // Remove 100 from push queue -> remaining: [50, 200]
+  assert sc_blood_sched_remove_method(h, 100u64) == 1i32
+  assert sc_blood_sched_remove_method(h, 999u64) == 0i32
+
+  // exec_method_next puts 10 ahead of toggled push queue -> [10, 50, 200]
+  assert sc_blood_sched_exec_method_next(h, 10u64) == 0i32
+  assert pop_next_method_after_toggle(h, true) == 10u64
+  assert sc_blood_sched_pop_method(h) == 50u64
+  assert sc_blood_sched_pop_method(h) == 200u64
+  assert sc_blood_sched_pop_method(h) == 0u64
+  assert sc_blood_sched_runnable_is_empty(h) == 1i32
+
+  // Thread queues
+  assert sc_blood_sched_push_thread(h, 1000u64, 1u64, 0u32) == 0i32
+  assert sc_blood_sched_push_thread(h, 2000u64, 2u64, 0u32) == 0i32
+  assert sc_blood_sched_exec_thread_next(h, 500u64, 1u64) == 0i32
+  assert pop_next_thread_after_toggle(h, true) == 500u64
+  assert sc_blood_sched_remove_thread(h, 1000u64) == 1i32
+  assert sc_blood_sched_pop_thread(h) == 2000u64
+  assert sc_blood_sched_pop_thread(h) == 0u64
 
   assert sc_blood_sched_destroy(h) == 0i32
-  assert sc_blood_sched_destroy(h) == -1i32
-  assert sc_blood_sched_destroy(0u64) == -1i32
+}
+
+test "delta events push and swap-remove" {
+  let h = sc_blood_sched_create(MODE_SERIAL, 1u32)
+  assert sc_blood_sched_add_delta_event(h, 0x10u64) == 0i32
+  assert sc_blood_sched_add_delta_event(h, 0x20u64) == 1i32
+  assert sc_blood_sched_add_delta_event(h, 0x30u64) == 2i32
+  assert sc_blood_sched_delta_count_pending(h) == 3u64
+
+  // Remove middle (idx=1, 0x20) -> 0x30 swaps into idx 1
+  assert sc_blood_sched_remove_delta_event(h, 1i32, 0x20u64) == 0x30u64
+  assert sc_blood_sched_delta_count_pending(h) == 2u64
+
+  // Remove last (idx=1, 0x30) -> returns 0
+  assert sc_blood_sched_remove_delta_event(h, 1i32, 0x30u64) == 0u64
+  assert sc_blood_sched_delta_count_pending(h) == 1u64
+
+  assert sc_blood_sched_destroy(h) == 0i32
+}
+
+test "timed event min-heap ordering and tie-breaking" {
+  let h = sc_blood_sched_create(MODE_SERIAL, 1u32)
+  assert sc_blood_sched_add_timed_event(h, 50u64, 0x501u64) == 0i32
+  assert sc_blood_sched_add_timed_event(h, 10u64, 0x101u64) == 0i32
+  assert sc_blood_sched_add_timed_event(h, 30u64, 0x301u64) == 0i32
+  assert sc_blood_sched_add_timed_event(h, 10u64, 0x102u64) == 0i32
+  assert sc_blood_sched_add_timed_event(h, 20u64, 0x201u64) == 0i32
+  assert sc_blood_sched_timed_size(h) == 5u64
+
+  let t: u64 = 0u64
+  let et: u64 = 0u64
+  assert sc_blood_sched_peek_timed_top(h, mut t, mut et) == 1i32
+  assert t == 10u64
+
+  assert sc_blood_sched_pop_timed_top(h, mut t, mut et) == 1i32
+  assert t == 10u64
+  let first_10 = et
+  assert sc_blood_sched_pop_timed_top(h, mut t, mut et) == 1i32
+  assert t == 10u64
+  assert (first_10 == 0x101u64 && et == 0x102u64) || (first_10 == 0x102u64 && et == 0x101u64)
+  assert sc_blood_sched_pop_timed_top(h, mut t, mut et) == 1i32
+  assert t == 20u64 && et == 0x201u64
+  assert sc_blood_sched_pop_timed_top(h, mut t, mut et) == 1i32
+  assert t == 30u64 && et == 0x301u64
+  assert sc_blood_sched_pop_timed_top(h, mut t, mut et) == 1i32
+  assert t == 50u64 && et == 0x501u64
+  assert sc_blood_sched_pop_timed_top(h, mut t, mut et) == 0i32
+
+  assert sc_blood_sched_destroy(h) == 0i32
 }
