@@ -435,6 +435,9 @@ sc_event::~sc_event()
     if( SC_UNLIKELY_( g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
         if( sc_blood_bridge* b = m_simc->blood_bridge() ) {
             b->cancel_deferred_immediate( this );
+            if( g_sc_async_mt_active.load( std::memory_order_relaxed ) ) {
+                b->async_clear_event_route( this );
+            }
         }
     }
 #endif
@@ -607,6 +610,177 @@ sc_event::trigger_waiters()
     }
 }
 
+uint64_t
+sc_event::trigger_for_worker( int32_t my_w, sc_blood_bridge* b,
+                              bool clear_notify, sc_process_b* skip_notifier )
+{
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    // Ultra-fast zero-lock path for private wait(SC_ZERO_TIME) timeout events:
+    // m_timeout_event_p is 100% private to a single thread pinned to my_w.
+    if ( clear_notify &&
+         m_threads_dynamic.size() == 1 &&
+         m_methods_static.empty() &&
+         m_methods_dynamic.empty() &&
+         m_threads_static.empty() ) {
+        sc_thread_handle th = m_threads_dynamic[0];
+        if ( SC_UNLIKELY_( th->m_timeout_event_p == this ) &&
+             SC_LIKELY_( th->m_state == sc_process_b::ps_normal &&
+                         th->m_trigger_type == sc_process_b::TIMEOUT &&
+                         !th->is_runnable() ) ) {
+            m_trigger_stamp = m_simc->change_stamp();
+            m_notify_type = NONE;
+            m_delta_event_index = -1;
+            m_timed = 0;
+            th->m_timed_out = true;
+            th->m_trigger_type = sc_process_b::STATIC;
+            m_threads_dynamic.clear();
+            b->async_push_local_thread( my_w, th );
+            return (1ULL << 63); // private event: no remote workers possible
+        }
+    }
+
+    // Stack buffers so we NEVER hold event_stripe_lock while invoking
+    // trigger_dynamic() / trigger_static() (which may lock another event stripe).
+    sc_method_handle  static_methods_buf[16];
+    std::size_t       n_static_methods = 0;
+    std::vector<sc_method_handle> static_methods_overflow;
+
+    sc_method_handle  dyn_methods_buf[16];
+    std::size_t       n_dyn_methods = 0;
+    std::vector<sc_method_handle> dyn_methods_overflow;
+
+    sc_thread_handle  static_threads_buf[16];
+    std::size_t       n_static_threads = 0;
+    std::vector<sc_thread_handle> static_threads_overflow;
+
+    sc_thread_handle  slow_threads_buf[16];
+    std::size_t       n_slow_threads = 0;
+    std::vector<sc_thread_handle> slow_threads_overflow;
+
+    uint64_t seen_mask = 0ULL;
+
+    {
+        event_stripe_lock lk( this );
+        m_trigger_stamp = m_simc->change_stamp();
+        if ( clear_notify ) {
+            m_notify_type = NONE;
+            m_delta_event_index = -1;
+            m_timed = 0;
+        }
+
+        if ( SC_UNLIKELY_( !m_methods_static.empty() ) ) {
+            const int size = static_cast<int>( m_methods_static.size() );
+            sc_method_handle* arr = &m_methods_static[0];
+            for ( int i = size - 1; i >= 0; --i ) {
+                sc_method_handle mh = arr[i];
+                const int32_t wid = b->resolve_worker_id( static_cast<sc_process_b*>( mh ) );
+                seen_mask |= (1ULL << static_cast<unsigned>( wid ));
+                if ( wid == my_w ) {
+                    if ( n_static_methods < 16 ) static_methods_buf[n_static_methods++] = mh;
+                    else static_methods_overflow.push_back( mh );
+                }
+            }
+        }
+
+        if ( SC_UNLIKELY_( !m_methods_dynamic.empty() ) ) {
+            const int size = static_cast<int>( m_methods_dynamic.size() );
+            sc_method_handle* arr = &m_methods_dynamic[0];
+            for ( int i = 0; i < size; ++i ) {
+                sc_method_handle mh = arr[i];
+                const int32_t wid = b->resolve_worker_id( static_cast<sc_process_b*>( mh ) );
+                seen_mask |= (1ULL << static_cast<unsigned>( wid ));
+                if ( wid == my_w ) {
+                    if ( n_dyn_methods < 16 ) dyn_methods_buf[n_dyn_methods++] = mh;
+                    else dyn_methods_overflow.push_back( mh );
+                }
+            }
+        }
+
+        if ( SC_UNLIKELY_( !m_threads_static.empty() ) ) {
+            const int size = static_cast<int>( m_threads_static.size() );
+            sc_thread_handle* arr = &m_threads_static[0];
+            for ( int i = size - 1; i >= 0; --i ) {
+                sc_thread_handle th = arr[i];
+                const int32_t wid = b->resolve_worker_id( static_cast<sc_process_b*>( th ) );
+                seen_mask |= (1ULL << static_cast<unsigned>( wid ));
+                if ( wid == my_w ) {
+                    if ( n_static_threads < 16 ) static_threads_buf[n_static_threads++] = th;
+                    else static_threads_overflow.push_back( th );
+                }
+            }
+        }
+
+        if ( SC_LIKELY_( !m_threads_dynamic.empty() ) ) {
+            int last_i = static_cast<int>( m_threads_dynamic.size() ) - 1;
+            sc_thread_handle* arr = &m_threads_dynamic[0];
+            for ( int i = 0; i <= last_i; ++i ) {
+                sc_thread_handle th = arr[i];
+                const int32_t wid = b->resolve_worker_id( static_cast<sc_process_b*>( th ) );
+                seen_mask |= (1ULL << static_cast<unsigned>( wid ));
+                if ( wid != my_w ) {
+                    continue;
+                }
+                if ( SC_LIKELY_( th->m_state == sc_process_b::ps_normal &&
+                                 th->m_trigger_type == sc_process_b::EVENT &&
+                                 !th->is_runnable() &&
+                                 skip_notifier != static_cast<sc_process_b*>( th ) ) ) {
+                    th->m_timed_out = false;
+                    th->m_event_p = 0;
+                    th->m_trigger_type = sc_process_b::STATIC;
+                    b->async_push_local_thread( my_w, th );
+                    arr[i] = arr[last_i];
+                    --i;
+                    --last_i;
+                } else {
+                    if ( n_slow_threads < 16 ) slow_threads_buf[n_slow_threads++] = th;
+                    else slow_threads_overflow.push_back( th );
+                }
+            }
+            if ( last_i < 0 ) {
+                m_threads_dynamic.clear();
+            } else if ( static_cast<std::size_t>( last_i + 1 ) != m_threads_dynamic.size() ) {
+                m_threads_dynamic.resize( static_cast<std::size_t>( last_i + 1 ) );
+            }
+        }
+    } // release event_stripe_lock BEFORE calling any slow trigger paths!
+
+    const sc_curr_proc_info saved = sc_tl_curr_proc_info;
+    if ( skip_notifier != nullptr ) {
+        sc_tl_curr_proc_info.process_handle = skip_notifier;
+        sc_tl_curr_proc_info.kind = skip_notifier->proc_kind();
+    } else {
+        sc_tl_curr_proc_info.process_handle = nullptr;
+        sc_tl_curr_proc_info.kind = SC_NO_PROC_;
+    }
+
+    for ( std::size_t i = 0; i < n_static_methods; ++i ) static_methods_buf[i]->trigger_static();
+    for ( auto* mh : static_methods_overflow ) mh->trigger_static();
+
+    for ( std::size_t i = 0; i < n_dyn_methods; ++i ) {
+        if ( dyn_methods_buf[i]->trigger_dynamic( this ) ) remove_dynamic( dyn_methods_buf[i] );
+    }
+    for ( auto* mh : dyn_methods_overflow ) {
+        if ( mh->trigger_dynamic( this ) ) remove_dynamic( mh );
+    }
+
+    for ( std::size_t i = 0; i < n_static_threads; ++i ) static_threads_buf[i]->trigger_static();
+    for ( auto* th : static_threads_overflow ) th->trigger_static();
+
+    for ( std::size_t i = 0; i < n_slow_threads; ++i ) {
+        if ( slow_threads_buf[i]->trigger_dynamic( this ) ) remove_dynamic( slow_threads_buf[i] );
+    }
+    for ( auto* th : slow_threads_overflow ) {
+        if ( th->trigger_dynamic( this ) ) remove_dynamic( th );
+    }
+
+    sc_tl_curr_proc_info = saved;
+    return seen_mask;
+#else
+    (void)my_w; (void)b; (void)clear_notify; (void)skip_notifier;
+    return 0ULL;
+#endif
+}
+
 bool sc_event::triggered() const
 {
     return m_trigger_stamp == m_simc->change_stamp();
@@ -617,6 +791,14 @@ sc_event::add_static_mt( sc_method_handle method_h ) const
 {
     event_stripe_lock lk( this );
     m_methods_static.push_back( method_h );
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    if ( SC_UNLIKELY_( g_sc_async_mt_active.load( std::memory_order_relaxed ) ) ) {
+        if ( sc_blood_bridge* b = m_simc->blood_bridge() ) {
+            b->async_record_event_waiter( const_cast<sc_event*>( this ),
+                                          static_cast<sc_process_b*>( method_h ) );
+        }
+    }
+#endif
 }
 
 void
@@ -624,6 +806,14 @@ sc_event::add_static_mt( sc_thread_handle thread_h ) const
 {
     event_stripe_lock lk( this );
     m_threads_static.push_back( thread_h );
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    if ( SC_UNLIKELY_( g_sc_async_mt_active.load( std::memory_order_relaxed ) ) ) {
+        if ( sc_blood_bridge* b = m_simc->blood_bridge() ) {
+            b->async_record_event_waiter( const_cast<sc_event*>( this ),
+                                          static_cast<sc_process_b*>( thread_h ) );
+        }
+    }
+#endif
 }
 
 void
@@ -631,6 +821,14 @@ sc_event::add_dynamic_mt( sc_method_handle method_h ) const
 {
     event_stripe_lock lk( this );
     m_methods_dynamic.push_back( method_h );
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    if ( SC_UNLIKELY_( g_sc_async_mt_active.load( std::memory_order_relaxed ) ) ) {
+        if ( sc_blood_bridge* b = m_simc->blood_bridge() ) {
+            b->async_record_event_waiter( const_cast<sc_event*>( this ),
+                                          static_cast<sc_process_b*>( method_h ) );
+        }
+    }
+#endif
 }
 
 void
@@ -638,6 +836,14 @@ sc_event::add_dynamic_mt( sc_thread_handle thread_h ) const
 {
     event_stripe_lock lk( this );
     m_threads_dynamic.push_back( thread_h );
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    if ( SC_UNLIKELY_( g_sc_async_mt_active.load( std::memory_order_relaxed ) ) ) {
+        if ( sc_blood_bridge* b = m_simc->blood_bridge() ) {
+            b->async_record_event_waiter( const_cast<sc_event*>( this ),
+                                          static_cast<sc_process_b*>( thread_h ) );
+        }
+    }
+#endif
 }
 
 bool

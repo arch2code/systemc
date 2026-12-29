@@ -7,7 +7,10 @@
 #define SC_BLOOD_BRIDGE_H
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -58,6 +61,12 @@ public:
     uint64_t register_process(uint64_t island_id, uint32_t kind, uint64_t cpp_handle);
     uint64_t register_event(uint64_t cpp_handle);
     uint64_t resolve_island_id(sc_process_b* proc);
+    int32_t  resolve_worker_id(sc_process_b* proc) noexcept;
+
+    // Async-delta (timestep-synchronized pinned-worker) helpers
+    void async_record_event_waiter(sc_event* e, sc_process_b* proc) noexcept;
+    void async_clear_event_route(sc_event* e) noexcept;
+    void async_push_local_thread(int32_t w, sc_thread_handle t) noexcept;
 
     // Runnable queues (Blood-owned)
     void             clear_runnables();
@@ -86,6 +95,8 @@ public:
     // Core delta-cycle & full simulation loops (Blood-orchestrated)
     void crunch(bool once);
     void simulate(const sc_time& until_t);
+    void report_async_stats() const noexcept;
+    bool try_chain_next_delta_in_cor(std::vector<uint64_t>& out_threads, int32_t& exit_rc) noexcept;
     void sync_suspended(bool suspended) noexcept { m_ex[17] = suspended ? 1u : 0u; }
 
     // Wave bracketing (is_mt=false for 1T bulk batching, is_mt=true for MT parallel wave)
@@ -138,8 +149,83 @@ private:
     static constexpr std::size_t ISLAND_CACHE_SIZE = 1024;
     static constexpr std::size_t ISLAND_CACHE_MASK = ISLAND_CACHE_SIZE - 1;
 
+    struct proc_worker_slot
+    {
+        std::atomic<sc_process_b*> proc{nullptr};
+        int32_t                    worker = 0;
+    };
+    static constexpr std::size_t PROC_WORKER_CACHE_SIZE = 16384;
+    static constexpr std::size_t PROC_WORKER_CACHE_MASK = PROC_WORKER_CACHE_SIZE - 1;
+
+    struct ev_route_slot
+    {
+        std::atomic<sc_event*> ev{nullptr};
+        std::atomic<uint64_t>  mask{0};
+    };
+    static constexpr std::size_t EV_ROUTE_SIZE = 32768;
+    static constexpr std::size_t EV_ROUTE_MASK = EV_ROUTE_SIZE - 1;
+
+    static constexpr std::size_t SPSC_CAP = 1024;
+    static constexpr std::size_t SPSC_MASK = SPSC_CAP - 1;
+
+    struct alignas(64) spsc_ring
+    {
+        alignas(64) std::atomic<uint64_t> tail{0};
+        alignas(64) std::atomic<uint64_t> head{0};
+        deferred_imm                      buf[SPSC_CAP];
+    };
+
+    struct alignas(64) async_worker
+    {
+        std::vector<sc_thread_handle> local_runnable;
+        std::vector<sc_thread_handle> cur_run;
+        std::vector<sc_method_handle> local_methods;
+        std::vector<sc_method_handle> cur_methods;
+        std::vector<sc_event*>        local_delta_evs;
+        std::vector<sc_event*>        tmp_evs;
+        std::vector<deferred_imm>     local_imm_evs;
+        std::vector<deferred_imm>     tmp_imm;
+        std::vector<uint64_t>         timed_times;
+        std::vector<uint64_t>         timed_ets;
+
+        alignas(64) std::atomic_flag  inbox_lock = ATOMIC_FLAG_INIT;
+        std::vector<deferred_imm>     inbox_evs;
+        std::vector<sc_thread_handle> inbox_threads;
+        std::vector<sc_method_handle> inbox_methods;
+        std::vector<deferred_imm>     drain_evs;
+        std::vector<sc_thread_handle> drain_threads;
+        std::vector<sc_method_handle> drain_methods;
+        std::atomic<bool>             has_inbox{false};
+
+        alignas(64) std::atomic<uint64_t> done_gen{0};
+        uint64_t stat_batches = 0;
+        uint64_t stat_threads = 0;
+        uint64_t stat_local_evs = 0;
+        uint64_t stat_private_evs = 0;
+        uint64_t stat_remote_sent = 0;
+        uint64_t stat_inbox_evs = 0;
+        uint64_t stat_spin_iters = 0;
+    };
+
     void ensure_worker_pool();
     void shutdown_worker_pool();
+    void ensure_async_pool();
+    void shutdown_async_pool();
+    void assign_async_workers();
+    uint64_t get_event_workers(sc_event* e, uint64_t observed_mask) noexcept;
+    void async_spsc_send(int32_t src_w, int32_t dst_w, sc_event* e, sc_process_b* notifier) noexcept;
+    void async_wake_workers(uint64_t sent_mask) noexcept;
+    bool async_has_incoming(int32_t my_w, const async_worker& aw) const noexcept;
+    void async_forward_event(sc_event* e, uint64_t remote_mask, sc_process_b* notifier) noexcept;
+    void async_push_remote_thread(int32_t target_w, sc_thread_handle t) noexcept;
+    void async_push_remote_method(int32_t target_w, sc_method_handle m) noexcept;
+    void async_drain_inbox(int32_t my_w, async_worker& aw) noexcept;
+    void async_run_worker_timestep(int32_t my_w) noexcept;
+    void async_flush_timed_to_blood() noexcept;
+    bool crunch_async_inner() noexcept;
+    void crunch_async_once() noexcept;
+    void crunch_async();
+    void simulate_async(const sc_time& until_t);
     void flush_deferred_immediates() noexcept;
     void flush_worker_batches() noexcept;
     void flush_notify_pushes() noexcept;
@@ -187,6 +273,31 @@ private:
     std::unordered_map<const sc_module*, uint64_t> m_module_to_island;
     std::unordered_map<sc_process_b*, uint64_t>    m_proc_to_island;
     island_cache_slot                              m_island_cache[ISLAND_CACHE_SIZE];
+
+    // Async-delta pinned worker pool state
+    uint32_t                                       m_partition_mode = 0; // 0=subsys, 1=chunk, 2=stripe
+    bool                                           m_async_pool_ready = false;
+    bool                                           m_async_assigned = false;
+    bool                                           m_async_stats = false;
+    uint64_t                                       m_async_wave_count = 0;
+    uint64_t                                       m_async_update_count = 0;
+    uint64_t                                       m_async_timestep_count = 0;
+    std::vector<sc_thread_handle>                  m_async_staged_threads;
+    std::vector<sc_method_handle>                  m_async_staged_methods;
+    std::vector<std::thread>                       m_async_threads;
+    std::vector<async_worker*>                     m_async_workers;
+    std::unique_ptr<spsc_ring[]>                   m_spsc_rings;
+    std::unique_ptr<proc_worker_slot[]>            m_proc_worker_cache;
+    std::unique_ptr<ev_route_slot[]>               m_ev_route_table;
+    std::unordered_map<uint64_t, int32_t>          m_island_to_worker;
+    std::unordered_map<sc_process_b*, int32_t>     m_proc_to_worker;
+    alignas(64) std::atomic<uint64_t>              m_async_wave_gen{0};
+    alignas(64) std::atomic<uint64_t>              m_async_active_mask{0};
+    alignas(64) std::atomic<bool>                  m_async_abort{false};
+    alignas(64) std::atomic<bool>                  m_async_shutdown{false};
+    alignas(64) std::atomic<uint32_t>              m_async_sleeping{0};
+    std::mutex                                     m_async_sleep_mtx;
+    std::condition_variable                        m_async_sleep_cv;
 };
 
 } // namespace sc_core

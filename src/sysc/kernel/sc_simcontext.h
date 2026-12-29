@@ -102,6 +102,8 @@ extern SC_API thread_local sc_process_b*     sc_tl_current_writer;
 // True only while a Blood multithreaded worker wave is actively executing.
 // Allows 1T runs and coordinator-only phases to skip atomic spinlocks & CAS loops.
 extern SC_API std::atomic<bool>              g_sc_mt_wave_active;
+// True only while a Blood timestep-synchronized async-delta MT worker phase is executing.
+extern SC_API std::atomic<bool>              g_sc_async_mt_active;
 
 enum sc_stop_mode {          // sc_stop modes:
     SC_STOP_FINISH_DELTA,
@@ -399,6 +401,11 @@ private:
     int32_t blood_run_thread( sc_thread_handle thread_h ) noexcept;
     int32_t blood_run_thread_worker( sc_thread_handle thread_h ) noexcept;
     int32_t blood_run_threads_batch( const uint64_t* procs, std::size_t len, bool is_mt ) noexcept;
+    int32_t blood_run_threads_batch_1t_chained( const uint64_t* procs, std::size_t len,
+                                                bool can_chain,
+                                                uint64_t& deltas_done,
+                                                uint64_t& wakeups_done,
+                                                int32_t& chained_exit_rc ) noexcept;
     bool    blood_run_update_phase( bool empty_eval_phase ) noexcept;
     int32_t blood_delta_hook( uint32_t kind, uint64_t arg ) noexcept;
 

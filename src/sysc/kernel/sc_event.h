@@ -334,6 +334,8 @@ private:
     void trigger();
     void trigger_deferred_imm();
     void trigger_waiters();
+    uint64_t trigger_for_worker( int32_t my_w, sc_blood_bridge* b,
+                                 bool clear_notify, sc_process_b* skip_notifier );
 
 private:
 

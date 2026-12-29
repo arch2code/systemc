@@ -99,7 +99,9 @@ sc_simcontext::reset_curr_proc()
         m_curr_proc_info.kind           = SC_NO_PROC_;
         m_current_writer                = 0;
     }
-    sc_process_b::m_last_created_process_p = 0;
+    if ( SC_UNLIKELY_( sc_process_b::m_last_created_process_p != 0 ) ) {
+        sc_process_b::m_last_created_process_p = 0;
+    }
 }
 
 inline

@@ -305,6 +305,7 @@ public:
 SC_API thread_local sc_curr_proc_info sc_tl_curr_proc_info;
 SC_API thread_local sc_process_b*     sc_tl_current_writer = 0;
 SC_API std::atomic<bool>              g_sc_mt_wave_active{false};
+SC_API std::atomic<bool>              g_sc_async_mt_active{false};
 static thread_local bool              sc_tl_in_blood_worker = false;
 
 // Pure POD TLS struct (zero TLS init/dtor guards under -ftls-model=initial-exec)
@@ -318,11 +319,15 @@ struct blood_cor_batch_state
     bool        active;
     bool        is_mt;
     bool        has_methods;
+    bool        can_chain_deltas;
+    int32_t     chained_exit_rc;
+    uint64_t    chained_deltas;
+    uint64_t    chained_wakeups;
 };
 #if defined(__GNUC__) || defined(__clang__)
-static __thread blood_cor_batch_state sc_tl_cor_batch = { nullptr, 0, 0, 0, 0, false, false, false };
+static __thread blood_cor_batch_state sc_tl_cor_batch = { nullptr, 0, 0, 0, 0, false, false, false, false, 0, 0, 0 };
 #else
-static thread_local blood_cor_batch_state sc_tl_cor_batch = { nullptr, 0, 0, 0, 0, false, false, false };
+static thread_local blood_cor_batch_state sc_tl_cor_batch = { nullptr, 0, 0, 0, 0, false, false, false, false, 0, 0, 0 };
 #endif
 static thread_local std::vector<sc_thread_handle> sc_tl_cor_priority;
 static thread_local std::vector<uint64_t>         sc_tl_cor_next_wave;
@@ -1216,6 +1221,9 @@ sc_simcontext::end()
     SC_DO_STAGE_CALLBACK_(simulation_done); // SC_POST_END_OF_SIMULATION
     m_end_of_simulation_called = true;
     if ( sched_profiler() ) sched_profiler()->report_once();
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    if ( blood_bridge() ) blood_bridge()->report_async_stats();
+#endif
 }
 
 void
@@ -1453,6 +1461,40 @@ sc_simcontext::next_cor()
                 }
             }
         }
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+        // In 1T mode when no primitive-channel updates or special hooks are pending,
+        // chain directly into the next delta cycle's thread wave WITHOUT returning to m_cor!
+        while ( SC_LIKELY_( sc_tl_cor_batch.can_chain_deltas &&
+                            !sc_tl_cor_batch.has_methods &&
+                            !m_forced_stop.load( std::memory_order_relaxed ) &&
+                            !m_paused.load( std::memory_order_relaxed ) &&
+                            !ext()->has_collectables.load( std::memory_order_relaxed ) &&
+                            !m_prim_channel_registry->pending_updates() ) ) {
+            int32_t exit_rc = 0;
+            if ( !blood_bridge()->try_chain_next_delta_in_cor( sc_tl_cor_owned_wave, exit_rc ) ) {
+                sc_tl_cor_batch.chained_exit_rc = exit_rc;
+                if ( exit_rc != 0 && exit_rc != 1 ) {
+                    sc_tl_cor_batch.chained_deltas++;
+                }
+                break;
+            }
+            sc_tl_cor_batch.chained_deltas++;
+            sc_tl_cor_batch.procs = sc_tl_cor_owned_wave.data();
+            sc_tl_cor_batch.idx   = 0;
+            sc_tl_cor_batch.len   = sc_tl_cor_owned_wave.size();
+            sc_tl_cor_batch.chained_wakeups += static_cast<uint64_t>( sc_tl_cor_batch.len );
+            while ( sc_tl_cor_batch.idx < sc_tl_cor_batch.len ) {
+                auto* next = reinterpret_cast<sc_thread_handle>(
+                    static_cast<uintptr_t>( sc_tl_cor_batch.procs[sc_tl_cor_batch.idx++] ) );
+                if ( SC_LIKELY_( next != nullptr && next->m_cor_p != nullptr ) ) {
+                    next->set_next_runnable( nullptr );
+                    set_curr_proc( static_cast<sc_process_b*>( next ) );
+                    return next->m_cor_p;
+                }
+            }
+            // All threads in the new delta wave had null m_cor_p; loop to chain next delta
+        }
+#endif
         if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) sched_profiler()->on_thread_switch( nullptr );
         return sc_tl_cor_batch.is_mt ? m_cor_pkg->get_main() : m_cor;
     }
@@ -1510,6 +1552,14 @@ sc_simcontext::suspend_current_thread( sc_cor* curr_cor )
 #endif
     sc_cor* cor_p = next_cor();
     if ( curr_cor != cor_p ) {
+#if !defined(SC_USE_PTHREADS) && !defined(SC_USE_STD_THREADS) && !defined(_WIN32)
+        if ( SC_LIKELY_( !sc_tl_cor_batch.is_mt ) ) {
+            static_cast<sc_cor_pkg_qt*>( m_cor_pkg )->yield_qt_fast(
+                static_cast<sc_cor_qt*>( curr_cor ),
+                static_cast<sc_cor_qt*>( cor_p ) );
+            return;
+        }
+#endif
         m_cor_pkg->yield( cor_p );
     }
 }
@@ -1686,13 +1736,20 @@ sc_simcontext::remove_delta_event( sc_event* e )
 int32_t
 sc_simcontext::blood_run_method( sc_method_handle method_h ) noexcept
 {
-    m_execution_phase = phase_evaluate;
+    if ( m_execution_phase != phase_evaluate ) {
+        m_execution_phase = phase_evaluate;
+    }
     method_h->set_next_runnable( nullptr );
+    const bool prev_worker = sc_tl_in_blood_worker;
+    if ( SC_UNLIKELY_( g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
+        sc_tl_in_blood_worker = true;
+    }
     set_curr_proc( static_cast<sc_process_b*>( method_h ) );
     if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) sched_profiler()->on_method_begin( method_h );
     bool ok = method_h->run_process();
     if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) sched_profiler()->on_method_end( method_h );
     reset_curr_proc();
+    sc_tl_in_blood_worker = prev_worker;
     return ok ? 0 : 1;
 }
 
@@ -1833,14 +1890,18 @@ sc_simcontext::blood_run_threads_batch( const uint64_t* procs, std::size_t len, 
         return 3; // all skipped
     }
 
-    sc_tl_cor_batch.procs       = const_cast<uint64_t*>( procs );
-    sc_tl_cor_batch.idx         = first;
-    sc_tl_cor_batch.len         = len;
-    sc_tl_cor_batch.prio_count  = 0u;
-    sc_tl_cor_batch.next_count  = 0u;
-    sc_tl_cor_batch.active      = true;
-    sc_tl_cor_batch.is_mt       = is_mt;
-    sc_tl_cor_batch.has_methods = false;
+    sc_tl_cor_batch.procs            = const_cast<uint64_t*>( procs );
+    sc_tl_cor_batch.idx              = first;
+    sc_tl_cor_batch.len              = len;
+    sc_tl_cor_batch.prio_count       = 0u;
+    sc_tl_cor_batch.next_count       = 0u;
+    sc_tl_cor_batch.active           = true;
+    sc_tl_cor_batch.is_mt            = is_mt;
+    sc_tl_cor_batch.has_methods      = false;
+    sc_tl_cor_batch.can_chain_deltas = false;
+    sc_tl_cor_batch.chained_exit_rc  = 0;
+    sc_tl_cor_batch.chained_deltas   = 0u;
+    sc_tl_cor_batch.chained_wakeups  = 0u;
 
     set_curr_proc( static_cast<sc_process_b*>( first_h ) );
     if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) sched_profiler()->on_thread_switch( first_h );
@@ -1882,6 +1943,114 @@ sc_simcontext::blood_run_threads_batch( const uint64_t* procs, std::size_t len, 
     sc_tl_cor_batch.active      = false;
     sc_tl_cor_batch.is_mt       = false;
     sc_tl_cor_batch.has_methods = false;
+
+    if ( SC_UNLIKELY_( sc_tl_cor_batch.next_count != 0u ) ) {
+        sc_tl_cor_batch.next_count = 0u;
+        if ( has_err || stop_imm ) {
+            for ( uint64_t p : sc_tl_cor_next_wave ) {
+                auto* rem = reinterpret_cast<sc_thread_handle>( static_cast<uintptr_t>( p ) );
+                if ( rem != nullptr ) rem->set_next_runnable( nullptr );
+            }
+        } else if ( blood_bridge() != nullptr ) {
+            for ( uint64_t p : sc_tl_cor_next_wave ) {
+                auto* rem = reinterpret_cast<sc_thread_handle>( static_cast<uintptr_t>( p ) );
+                if ( rem != nullptr ) blood_bridge()->push_thread( rem, false );
+            }
+        }
+        sc_tl_cor_next_wave.clear();
+    }
+
+    if ( has_err ) {
+        return 1;
+    }
+    if ( stop_imm ) {
+        return 2;
+    }
+    return 0;
+}
+
+int32_t
+sc_simcontext::blood_run_threads_batch_1t_chained(
+    const uint64_t* procs, std::size_t len, bool can_chain,
+    uint64_t& deltas_done, uint64_t& wakeups_done, int32_t& chained_exit_rc ) noexcept
+{
+    chained_exit_rc = 0;
+    if ( len == 0 || procs == nullptr ) {
+        return 3; // skipped
+    }
+    std::size_t first = 0;
+    sc_thread_handle first_h = nullptr;
+    while ( first < len ) {
+        auto* cand = reinterpret_cast<sc_thread_handle>( static_cast<uintptr_t>( procs[first] ) );
+        ++first;
+        if ( cand != nullptr ) {
+            cand->set_next_runnable( nullptr );
+            if ( cand->m_cor_p != nullptr ) {
+                first_h = cand;
+                break;
+            }
+        }
+    }
+    if ( first_h == nullptr ) {
+        return 3; // all skipped
+    }
+
+    sc_tl_cor_batch.procs            = const_cast<uint64_t*>( procs );
+    sc_tl_cor_batch.idx              = first;
+    sc_tl_cor_batch.len              = len;
+    sc_tl_cor_batch.prio_count       = 0u;
+    sc_tl_cor_batch.next_count       = 0u;
+    sc_tl_cor_batch.active           = true;
+    sc_tl_cor_batch.is_mt            = false;
+    sc_tl_cor_batch.has_methods      = false;
+    sc_tl_cor_batch.can_chain_deltas = can_chain;
+    sc_tl_cor_batch.chained_exit_rc  = 0;
+    sc_tl_cor_batch.chained_deltas   = 0u;
+    sc_tl_cor_batch.chained_wakeups  = static_cast<uint64_t>( len );
+
+    set_curr_proc( static_cast<sc_process_b*>( first_h ) );
+    if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) sched_profiler()->on_thread_switch( first_h );
+#if !defined(SC_USE_PTHREADS) && !defined(SC_USE_STD_THREADS) && !defined(_WIN32)
+    static_cast<sc_cor_pkg_qt*>( m_cor_pkg )->yield_qt_fast(
+        static_cast<sc_cor_qt*>( m_cor ),
+        static_cast<sc_cor_qt*>( first_h->m_cor_p ) );
+#else
+    m_cor_pkg->yield( first_h->m_cor_p );
+#endif
+    if ( SC_UNLIKELY_( sched_profiler() != nullptr ) ) sched_profiler()->on_thread_switch( nullptr );
+    reset_curr_proc();
+
+    if ( SC_UNLIKELY_( sc_tl_cor_batch.idx < sc_tl_cor_batch.len ) ) {
+        for ( std::size_t i = sc_tl_cor_batch.idx; i < sc_tl_cor_batch.len; ++i ) {
+            auto* rem = reinterpret_cast<sc_thread_handle>( static_cast<uintptr_t>( sc_tl_cor_batch.procs[i] ) );
+            if ( rem != nullptr ) rem->set_next_runnable( nullptr );
+        }
+    }
+    if ( SC_UNLIKELY_( sc_tl_cor_batch.prio_count != 0u ) ) {
+        for ( auto* rem : sc_tl_cor_priority ) {
+            if ( rem != nullptr ) rem->set_next_runnable( nullptr );
+        }
+        sc_tl_cor_priority.clear();
+        sc_tl_cor_batch.prio_count = 0u;
+    }
+
+    const bool has_err = m_error.load( std::memory_order_acquire ) != nullptr;
+    const bool stop_imm = m_forced_stop.load( std::memory_order_acquire ) && stop_mode == SC_STOP_IMMEDIATE;
+
+    deltas_done     += sc_tl_cor_batch.chained_deltas;
+    wakeups_done    += sc_tl_cor_batch.chained_wakeups;
+    chained_exit_rc  = sc_tl_cor_batch.chained_exit_rc;
+
+    sc_tl_cor_batch.procs            = nullptr;
+    sc_tl_cor_batch.idx              = 0;
+    sc_tl_cor_batch.len              = 0;
+    sc_tl_cor_batch.active           = false;
+    sc_tl_cor_batch.is_mt            = false;
+    sc_tl_cor_batch.has_methods      = false;
+    sc_tl_cor_batch.can_chain_deltas = false;
+    sc_tl_cor_batch.chained_exit_rc  = 0;
+    sc_tl_cor_batch.chained_deltas   = 0u;
+    sc_tl_cor_batch.chained_wakeups  = 0u;
 
     if ( SC_UNLIKELY_( sc_tl_cor_batch.next_count != 0u ) ) {
         sc_tl_cor_batch.next_count = 0u;

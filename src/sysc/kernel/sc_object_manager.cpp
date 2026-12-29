@@ -270,6 +270,8 @@ sc_object_manager::first_object()
     return result_p;
 }
 
+static thread_local sc_object_manager::object_vector_t tl_sc_object_stack;
+
 // +----------------------------------------------------------------------------
 // |"sc_object_manager::hierarchy_curr"
 // | 
@@ -279,6 +281,8 @@ sc_object_manager::first_object()
 sc_object_host*
 sc_object_manager::hierarchy_curr()
 {
+    if ( SC_UNLIKELY_( !tl_sc_object_stack.empty() ) )
+        return tl_sc_object_stack.back();
     return !m_object_stack.empty() ? m_object_stack.back() : NULL;
 }
 
@@ -291,6 +295,11 @@ sc_object_manager::hierarchy_curr()
 sc_object_host*
 sc_object_manager::hierarchy_pop()
 {
+    if ( SC_UNLIKELY_( !tl_sc_object_stack.empty() ) ) {
+        sc_object_host* result_p = tl_sc_object_stack.back();
+        tl_sc_object_stack.pop_back();
+        return result_p;
+    }
     if ( m_object_stack.empty() )
         return NULL;
     sc_object_host* result_p = m_object_stack.back();
@@ -310,6 +319,10 @@ sc_object_manager::hierarchy_pop()
 void
 sc_object_manager::hierarchy_push(sc_object_host* object_p)
 {
+    if ( SC_UNLIKELY_( g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
+        tl_sc_object_stack.push_back(object_p);
+        return;
+    }
     m_object_stack.push_back(object_p);
 }
 
@@ -322,7 +335,7 @@ sc_object_manager::hierarchy_push(sc_object_host* object_p)
 int
 sc_object_manager::hierarchy_size()
 {
-    return static_cast<int>( m_object_stack.size() );
+    return static_cast<int>( tl_sc_object_stack.size() + m_object_stack.size() );
 }
 
 // +----------------------------------------------------------------------------
