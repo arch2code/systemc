@@ -1,0 +1,291 @@
+// SystemC Multithreaded Scheduler in Blood (Phase 0/1 Foundation)
+
+pub const ABI_VERSION: u32 = 1u32
+
+pub const MODE_SERIAL: u32 = 0u32
+pub const MODE_BLOCK: u32 = 1u32
+pub const MODE_PARALLEL: u32 = 2u32
+
+pub const PROC_METHOD: u32 = 0u32
+pub const PROC_THREAD: u32 = 1u32
+pub const PROC_CTHREAD: u32 = 2u32
+
+@repr(C)
+@derive(Copy)
+pub struct SchedStats {
+  pub abi_version: u32,
+  pub mode: u32,
+  pub num_threads: u32,
+  pub reserved: u32,
+  pub num_islands: u64,
+  pub num_processes: u64,
+  pub num_events: u64,
+  pub delta_cycles: u64,
+  pub thread_wakeups: u64,
+  pub method_wakeups: u64,
+}
+
+@derive(Copy)
+priv struct IslandEntry {
+  pub id: u64,
+  pub tag: u64,
+  pub worker_id: u32,
+  pub proc_count: u32,
+}
+
+@derive(Copy)
+priv struct ProcessEntry {
+  pub id: u64,
+  pub island_id: u64,
+  pub cpp_handle: u64,
+  pub kind: u32,
+  pub state: u32,
+}
+
+@derive(Copy)
+priv struct EventEntry {
+  pub id: u64,
+  pub cpp_handle: u64,
+  pub notify_kind: u32,
+  pub reserved: u32,
+  pub notify_time: u64,
+}
+
+priv struct SchedulerState {
+  pub mode: u32,
+  pub num_threads: u32,
+  pub islands: Vec<IslandEntry>,
+  pub processes: Vec<ProcessEntry>,
+  pub events: Vec<EventEntry>,
+  pub delta_cycles: u64,
+  pub thread_wakeups: u64,
+  pub method_wakeups: u64,
+}
+
+priv fn normalize_mode(mode: u32) -> u32 {
+  if mode <= MODE_PARALLEL {
+    mode
+  } else {
+    MODE_BLOCK
+  }
+}
+
+priv fn normalize_threads(n: u32) -> u32 {
+  if n == 0u32 {
+    1u32
+  } else {
+    n
+  }
+}
+
+priv fn new_state(mode: u32, num_threads: u32) -> SchedulerState {
+  SchedulerState {
+    mode: normalize_mode(mode),
+    num_threads: normalize_threads(num_threads),
+    islands: Vec.new<IslandEntry>(),
+    processes: Vec.new<ProcessEntry>(),
+    events: Vec.new<EventEntry>(),
+    delta_cycles: 0u64,
+    thread_wakeups: 0u64,
+    method_wakeups: 0u64,
+  }
+}
+
+@export("sc_blood_sched_abi_version")
+pub fn sc_blood_sched_abi_version() -> u32 {
+  ABI_VERSION
+}
+
+@export("sc_blood_sched_create")
+pub fn sc_blood_sched_create(mode: u32, num_threads: u32) -> u64 {
+  let state = new_state(mode, num_threads)
+  match std.hot.try_box_new_shared(move state) {
+    .Ok(h) => h,
+    .Err(_) => 0u64,
+  }
+}
+
+@export("sc_blood_sched_destroy")
+pub fn sc_blood_sched_destroy(handle: u64) -> i32 {
+  if handle == 0u64 {
+    return -1i32
+  }
+  if std.hot.try_box_drop<SchedulerState>(handle) {
+    0i32
+  } else {
+    -1i32
+  }
+}
+
+@export("sc_blood_sched_set_mode")
+pub fn sc_blood_sched_set_mode(handle: u64, mode: u32) -> i32 {
+  if handle == 0u64 {
+    return -1i32
+  }
+  let res = std.hot.try_with_box_mut<SchedulerState, i32>(handle) { mut s =>
+    s.mode = normalize_mode(mode)
+    0i32
+  }
+  res ?? -1i32
+}
+
+@export("sc_blood_sched_set_threads")
+pub fn sc_blood_sched_set_threads(handle: u64, num_threads: u32) -> i32 {
+  if handle == 0u64 {
+    return -1i32
+  }
+  let res = std.hot.try_with_box_mut<SchedulerState, i32>(handle) { mut s =>
+    s.num_threads = normalize_threads(num_threads)
+    0i32
+  }
+  res ?? -1i32
+}
+
+@export("sc_blood_sched_register_island")
+pub fn sc_blood_sched_register_island(handle: u64, tag: u64) -> u64 {
+  if handle == 0u64 {
+    return 0u64
+  }
+  let res = std.hot.try_with_box_mut<SchedulerState, u64>(handle) { mut s =>
+    let idx = s.islands.len()
+    let id = idx + 1u64
+    let workers = s.num_threads.to_u64()
+    let worker_id = (idx % workers).to_u32()
+    s.islands.push(IslandEntry {
+      id: id,
+      tag: tag,
+      worker_id: worker_id,
+      proc_count: 0u32,
+    })
+    id
+  }
+  res ?? 0u64
+}
+
+@export("sc_blood_sched_register_process")
+pub fn sc_blood_sched_register_process(handle: u64, island_id: u64, kind: u32, cpp_handle: u64) -> u64 {
+  if handle == 0u64 {
+    return 0u64
+  }
+  let res = std.hot.try_with_box_mut<SchedulerState, u64>(handle) { mut s =>
+    let id = s.processes.len() + 1u64
+    s.processes.push(ProcessEntry {
+      id: id,
+      island_id: island_id,
+      cpp_handle: cpp_handle,
+      kind: kind,
+      state: 0u32,
+    })
+    if island_id > 0u64 && island_id <= s.islands.len() {
+      let idx = island_id - 1u64
+      let entry = s.islands[idx]
+      let updated = IslandEntry {
+        id: entry.id,
+        tag: entry.tag,
+        worker_id: entry.worker_id,
+        proc_count: entry.proc_count + 1u32,
+      }
+      let _ = std.Vec.replace(mut s.islands, idx, updated) ?? entry
+    }
+    id
+  }
+  res ?? 0u64
+}
+
+@export("sc_blood_sched_register_event")
+pub fn sc_blood_sched_register_event(handle: u64, cpp_handle: u64) -> u64 {
+  if handle == 0u64 {
+    return 0u64
+  }
+  let res = std.hot.try_with_box_mut<SchedulerState, u64>(handle) { mut s =>
+    let id = s.events.len() + 1u64
+    s.events.push(EventEntry {
+      id: id,
+      cpp_handle: cpp_handle,
+      notify_kind: 0u32,
+      reserved: 0u32,
+      notify_time: 0u64,
+    })
+    id
+  }
+  res ?? 0u64
+}
+
+@export("sc_blood_sched_get_stats")
+pub fn sc_blood_sched_get_stats(handle: u64, mut out: SchedStats) -> i32 {
+  if handle == 0u64 {
+    return -1i32
+  }
+  let res = std.hot.try_with_box<SchedulerState, SchedStats>(handle) { s =>
+    SchedStats {
+      abi_version: ABI_VERSION,
+      mode: s.mode,
+      num_threads: s.num_threads,
+      reserved: 0u32,
+      num_islands: s.islands.len(),
+      num_processes: s.processes.len(),
+      num_events: s.events.len(),
+      delta_cycles: s.delta_cycles,
+      thread_wakeups: s.thread_wakeups,
+      method_wakeups: s.method_wakeups,
+    }
+  }
+  match res {
+    .Some(st) => {
+      out = st
+      0i32
+    },
+    .None => -1i32,
+  }
+}
+
+test "scheduler lifecycle and registration" {
+  assert sc_blood_sched_abi_version() == 1u32
+  let h = sc_blood_sched_create(MODE_BLOCK, 4u32)
+  assert h != 0u64
+
+  let isl1 = sc_blood_sched_register_island(h, 0x1000u64)
+  let isl2 = sc_blood_sched_register_island(h, 0x2000u64)
+  assert isl1 == 1u64
+  assert isl2 == 2u64
+
+  let p1 = sc_blood_sched_register_process(h, isl1, PROC_THREAD, 0xAAAu64)
+  let p2 = sc_blood_sched_register_process(h, isl1, PROC_THREAD, 0xBBBu64)
+  let p3 = sc_blood_sched_register_process(h, isl2, PROC_METHOD, 0xCCCu64)
+  assert p1 == 1u64
+  assert p2 == 2u64
+  assert p3 == 3u64
+
+  let e1 = sc_blood_sched_register_event(h, 0xDDDu64)
+  assert e1 == 1u64
+
+  let st = SchedStats {
+    abi_version: 0u32,
+    mode: 0u32,
+    num_threads: 0u32,
+    reserved: 0u32,
+    num_islands: 0u64,
+    num_processes: 0u64,
+    num_events: 0u64,
+    delta_cycles: 0u64,
+    thread_wakeups: 0u64,
+    method_wakeups: 0u64,
+  }
+  assert sc_blood_sched_get_stats(h, mut st) == 0i32
+  assert st.abi_version == 1u32
+  assert st.mode == MODE_BLOCK
+  assert st.num_threads == 4u32
+  assert st.num_islands == 2u64
+  assert st.num_processes == 3u64
+  assert st.num_events == 1u64
+
+  assert sc_blood_sched_set_threads(h, 8u32) == 0i32
+  assert sc_blood_sched_set_mode(h, MODE_PARALLEL) == 0i32
+  assert sc_blood_sched_get_stats(h, mut st) == 0i32
+  assert st.mode == MODE_PARALLEL
+  assert st.num_threads == 8u32
+
+  assert sc_blood_sched_destroy(h) == 0i32
+  assert sc_blood_sched_destroy(h) == -1i32
+  assert sc_blood_sched_destroy(0u64) == -1i32
+}

@@ -77,6 +77,8 @@ class sc_cthread_process;
 class sc_thread_process;
 class sc_reset_finder;
 class sc_stub_registry;
+class sc_blood_bridge;
+class sc_sched_profiler;
 
 extern sc_simcontext* sc_get_curr_simcontext();
 
@@ -446,6 +448,9 @@ private:
 
     int                         m_suspend;
     int                         m_unsuspendable;
+
+    sc_blood_bridge*            m_blood_bridge;
+    sc_sched_profiler*          m_sched_profiler;
 
 private:
 

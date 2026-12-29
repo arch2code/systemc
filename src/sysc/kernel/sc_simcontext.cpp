@@ -30,6 +30,8 @@
 
 #include "sysc/kernel/sc_simcontext.h"
 #include "sysc/kernel/sc_simcontext_int.h"
+#include "sysc/kernel/sc_blood_bridge.h"
+#include "sysc/kernel/sc_sched_profiler.h"
 
 #include "sysc/kernel/sc_cor_fiber.h"
 #include "sysc/kernel/sc_cor_pthread.h"
@@ -360,6 +362,12 @@ sc_simcontext::init()
     m_stage = (sc_stage)(0);
     m_suspend = 0;
     m_unsuspendable = 0;
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+    m_blood_bridge = new sc_blood_bridge(this);
+#else
+    m_blood_bridge = nullptr;
+#endif
+    m_sched_profiler = sc_sched_profiler::env_enabled() ? new sc_sched_profiler() : nullptr;
 }
 
 void
@@ -367,6 +375,11 @@ sc_simcontext::clean()
 {
     // remove remaining zombie processes
     do_collect_processes();
+
+    delete m_sched_profiler;
+    m_sched_profiler = nullptr;
+    delete m_blood_bridge;
+    m_blood_bridge = nullptr;
 
     delete m_stub_registry;
     delete m_method_invoker_p;
@@ -414,7 +427,8 @@ sc_simcontext::sc_simcontext() :
     m_in_simulator_control(false), m_end_of_simulation_called(false),
     m_simulation_status(SC_ELABORATION), m_start_of_simulation_called(false),
     m_cor_pkg(0), m_cor(0), m_reset_finder_q(0),
-    m_suspend(0), m_unsuspendable(0)
+    m_suspend(0), m_unsuspendable(0),
+    m_blood_bridge(nullptr), m_sched_profiler(nullptr)
 {
     init();
 }
@@ -506,6 +520,10 @@ sc_simcontext::crunch( bool once )
 
 	// EVALUATE PHASE
 
+	if ( m_sched_profiler ) {
+	    m_sched_profiler->on_delta_begin();
+	    m_sched_profiler->on_eval_begin();
+	}
 	m_execution_phase = phase_evaluate;
 	bool empty_eval_phase = true;
 	while( true )
@@ -517,7 +535,10 @@ sc_simcontext::crunch( bool once )
 	    sc_method_handle method_h = pop_runnable_method();
 	    while( method_h != 0 ) {
 		empty_eval_phase = false;
-		if ( !method_h->run_process() )
+		if ( m_sched_profiler ) m_sched_profiler->on_method_begin( method_h );
+		bool method_ok = method_h->run_process();
+		if ( m_sched_profiler ) m_sched_profiler->on_method_end( method_h );
+		if ( !method_ok )
 		{
 		    goto out;
 		}
@@ -535,7 +556,9 @@ sc_simcontext::crunch( bool once )
 
 	    if( thread_h != 0 ) {
 	        empty_eval_phase = false;
+		if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( thread_h );
 		m_cor_pkg->yield( thread_h->m_cor_p );
+		if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( nullptr );
 	    }
 	    if( m_error ) {
 		goto out;
@@ -552,6 +575,7 @@ sc_simcontext::crunch( bool once )
 		break;
 	    }
 	}
+	if ( m_sched_profiler ) m_sched_profiler->on_eval_end();
 
         // remove finally dead zombies:
         do_collect_processes();
@@ -561,6 +585,7 @@ sc_simcontext::crunch( bool once )
 	// The change stamp must be updated first so that event_occurred()
 	// will work.
 
+	if ( m_sched_profiler ) m_sched_profiler->on_update_begin();
 	m_execution_phase = phase_update;
 	if ( !empty_eval_phase )
 	{
@@ -568,6 +593,7 @@ sc_simcontext::crunch( bool once )
 	}
 	m_prim_channel_registry->perform_update();
 	SC_DO_STAGE_CALLBACK_(update_done); // SC_POST_UPDATE
+	if ( m_sched_profiler ) m_sched_profiler->on_update_end();
 	m_execution_phase = phase_notify;
 
 #if SC_SIMCONTEXT_TRACING_
@@ -600,6 +626,7 @@ sc_simcontext::crunch( bool once )
 	// subsequent execution.
 
         int size = m_delta_events.size();
+	if ( m_sched_profiler ) m_sched_profiler->on_notify_begin( static_cast<std::size_t>(size) );
 	if ( size != 0 )
 	{
 	    sc_event** l_events = &m_delta_events[0];
@@ -608,6 +635,10 @@ sc_simcontext::crunch( bool once )
 		l_events[i]->trigger();
 	    } while( -- i >= 0 );
 	    m_delta_events.clear();
+	}
+	if ( m_sched_profiler ) {
+	    m_sched_profiler->on_notify_end();
+	    m_sched_profiler->on_delta_end( empty_eval_phase );
 	}
 
 	if ( !empty_eval_phase )
@@ -985,6 +1016,7 @@ sc_simcontext::do_timestep(const sc_time& t)
     m_curr_time = t;
     m_change_stamp++;
     m_initial_delta_count_at_current_time = m_delta_count;
+    if ( m_sched_profiler ) m_sched_profiler->on_timestep();
 }
 
 void
@@ -1070,6 +1102,7 @@ sc_simcontext::end()
     m_module_registry->simulation_done();
     SC_DO_STAGE_CALLBACK_(simulation_done); // SC_POST_END_OF_SIMULATION
     m_end_of_simulation_called = true;
+    if ( m_sched_profiler ) m_sched_profiler->report_once();
 }
 
 void
@@ -1257,6 +1290,7 @@ sc_cor*
 sc_simcontext::next_cor()
 {
     if( m_error ) {
+	if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( nullptr );
 	return m_cor;
     }
 
@@ -1267,8 +1301,10 @@ sc_simcontext::next_cor()
     }
 
     if( thread_h != 0 ) {
+	if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( thread_h );
 	return thread_h->m_cor_p;
     } else {
+	if ( m_sched_profiler ) m_sched_profiler->on_thread_switch( nullptr );
 	return m_cor;
     }
 }

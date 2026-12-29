@@ -44,6 +44,53 @@ cmake_minimum_required(VERSION 3.16...3.31)
 # Build rules for SystemC library
 ###############################################################################
 
+###############################################################################
+# Blood scheduler static library (optional)
+###############################################################################
+
+if (ENABLE_BLOOD_SCHEDULER)
+    set(SC_BLOOD_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/sysc/blood_sched")
+    set(SC_BLOOD_BIN_DIR "${CMAKE_CURRENT_BINARY_DIR}/blood_sched")
+    set(SC_BLOOD_LIB     "${SC_BLOOD_BIN_DIR}/libsc_blood_sched.a")
+    set(SC_BLOOD_HDR     "${SC_BLOOD_BIN_DIR}/sc_blood_sched.h")
+    set(SC_BLOOD_DB      "${SC_BLOOD_BIN_DIR}/.blood-db")
+
+    set(SC_BLOOD_BUILD_FLAGS "--release")
+    if (CMAKE_BUILD_TYPE STREQUAL "Debug")
+        set(SC_BLOOD_BUILD_FLAGS "--dev")
+    elseif (CMAKE_BUILD_TYPE STREQUAL "Asan" OR CMAKE_BUILD_TYPE STREQUAL "ASAN")
+        set(SC_BLOOD_BUILD_FLAGS "--dev" "--asan")
+    elseif (CMAKE_BUILD_TYPE STREQUAL "Tsan" OR CMAKE_BUILD_TYPE STREQUAL "TSAN")
+        set(SC_BLOOD_BUILD_FLAGS "--dev" "--tsan")
+    elseif (CMAKE_BUILD_TYPE STREQUAL "UBsan" OR CMAKE_BUILD_TYPE STREQUAL "UBSAN")
+        set(SC_BLOOD_BUILD_FLAGS "--dev" "--ubsan")
+    endif()
+
+    file(GLOB SC_BLOOD_SOURCES
+         "${SC_BLOOD_SRC_DIR}/package.blood"
+         "${SC_BLOOD_SRC_DIR}/*.blood")
+
+    add_custom_command(
+        OUTPUT "${SC_BLOOD_LIB}" "${SC_BLOOD_HDR}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${SC_BLOOD_BIN_DIR}"
+        COMMAND "${BLOOD_EXECUTABLE}" --db "${SC_BLOOD_DB}" build sc_blood_sched
+                ${SC_BLOOD_BUILD_FLAGS}
+                --emit staticlib
+                --emit-header "${SC_BLOOD_HDR}"
+                --rt-prefix sc_blood
+                -o "${SC_BLOOD_LIB}"
+        WORKING_DIRECTORY "${SC_BLOOD_SRC_DIR}"
+        DEPENDS ${SC_BLOOD_SOURCES}
+        COMMENT "Building Blood scheduler static library (libsc_blood_sched.a)"
+        VERBATIM
+    )
+
+    add_custom_target(sc_blood_sched_build DEPENDS "${SC_BLOOD_LIB}" "${SC_BLOOD_HDR}")
+    add_library(sc_blood_sched STATIC IMPORTED GLOBAL)
+    set_target_properties(sc_blood_sched PROPERTIES IMPORTED_LOCATION "${SC_BLOOD_LIB}")
+    add_dependencies(sc_blood_sched sc_blood_sched_build)
+endif (ENABLE_BLOOD_SCHEDULER)
+
 option(SYSTEMC_UNITY_BUILD "Enable unity build" OFF)
 
 function(add_systemc_library libName scBuildDefine)
@@ -72,6 +119,7 @@ function(add_systemc_library libName scBuildDefine)
         $<$<BOOL:${ENABLE_ASSERTIONS}>:SC_ENABLE_ASSERTIONS>
         $<$<BOOL:${ENABLE_PTHREADS}>:SC_USE_PTHREADS>
         $<$<BOOL:${ENABLE_STD_THREADS}>:SC_USE_STD_THREADS>
+        $<$<BOOL:${ENABLE_BLOOD_SCHEDULER}>:SC_ENABLE_BLOOD_SCHEDULER>
         $<$<BOOL:${OVERRIDE_DEFAULT_STACK_SIZE}>:
         SC_OVERRIDE_DEFAULT_STACK_SIZE=${OVERRIDE_DEFAULT_STACK_SIZE}>
         $<$<AND:$<BOOL:${WIN32}>,$<BOOL:${MSVC}>>:_LIB>)
@@ -94,6 +142,12 @@ function(add_systemc_library libName scBuildDefine)
         PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+
+    if (ENABLE_BLOOD_SCHEDULER)
+        target_include_directories(${libName} PRIVATE "${SC_BLOOD_BIN_DIR}")
+        target_link_libraries(${libName} PRIVATE sc_blood_sched ${CMAKE_DL_LIBS} m)
+        add_dependencies(${libName} sc_blood_sched_build)
+    endif (ENABLE_BLOOD_SCHEDULER)
 
     if (APPLE)
       # sc_main is OK to be undefined
@@ -177,6 +231,8 @@ set(SYSTEMC_CORE_SRC
         sysc/datatypes/int/sc_unsigned.cpp
         sysc/datatypes/misc/sc_value_base.cpp
         sysc/kernel/sc_attribute.cpp
+        sysc/kernel/sc_blood_bridge.cpp
+        sysc/kernel/sc_sched_profiler.cpp
         sysc/kernel/sc_cor_fiber.cpp
         sysc/kernel/sc_cor_pthread.cpp
         sysc/kernel/sc_cor_qt.cpp
@@ -421,6 +477,8 @@ set(SYSTEMC_CORE_SRC
         )
 
 set(SYSTEMC_CORE_SRC_PRIVATE
+        sysc/kernel/sc_blood_bridge.h
+        sysc/kernel/sc_sched_profiler.h
         sysc/kernel/sc_cor_fiber.h
         sysc/kernel/sc_cor_pthread.h
         sysc/kernel/sc_cor_qt.h

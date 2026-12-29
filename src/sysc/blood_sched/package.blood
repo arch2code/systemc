@@ -1,0 +1,17 @@
+Package {
+  name: "sc_blood_sched",
+  ffi: Ffi {
+    symbols: [
+      "sc_blood_sched_abi_version",
+      "sc_blood_sched_create",
+      "sc_blood_sched_destroy",
+      "sc_blood_sched_set_mode",
+      "sc_blood_sched_set_threads",
+      "sc_blood_sched_register_island",
+      "sc_blood_sched_register_process",
+      "sc_blood_sched_register_event",
+      "sc_blood_sched_get_stats",
+      "@indirect",
+    ],
+  },
+}
