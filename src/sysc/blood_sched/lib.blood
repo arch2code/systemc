@@ -2333,6 +2333,7 @@ pub fn sc_blood_sched_simulate(
         let wake_add: u64 = 0u64
 
         while true {
+          let woke_direct = false
           let woke_direct_ptr: u64 = 0u64
           let woke_direct_len: u64 = 0u64
           let exit_sim = false
@@ -2422,6 +2423,7 @@ pub fn sc_blood_sched_simulate(
                 let _ = push_ex_runnables_from_addr(handle, cb.ex_addr, mut thread_buf, mut tmp_m)
                 exit_sim = true
               } else {
+                woke_direct = true
                 woke_direct_ptr = std.ffi.Ptr.read_at(ex_r, EX_THREADS_PTR)
                 woke_direct_len = std.ffi.Ptr.read_at(ex_r, EX_THREADS_LEN)
               }
@@ -2444,7 +2446,7 @@ pub fn sc_blood_sched_simulate(
             break
           }
 
-          if woke_direct_len > 0u64 {
+          if woke_direct {
             let step_rc = CppCallbacks.step_1t(
               cb.step_1t_fn, simc, woke_direct_ptr, woke_direct_len, 1u32)
             if step_rc == STEP_FUSED_DELTA_DONE {

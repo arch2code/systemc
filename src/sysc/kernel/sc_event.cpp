@@ -502,7 +502,21 @@ sc_event::trigger_waiters()
         int i = size - 1;
         do {
             sc_method_handle method_h = l_methods_static[i];
-            method_h->trigger_static();
+#ifdef SC_ENABLE_BLOOD_SCHEDULER
+            if ( SC_LIKELY_( method_h->m_state == sc_process_b::ps_normal &&
+                             method_h->m_trigger_type == sc_process_b::STATIC &&
+                             !method_h->is_runnable() &&
+                             sc_tl_curr_proc_info.process_handle != static_cast<sc_process_b*>( method_h ) &&
+                             tl_blood_fast_notify_simc == m_simc ) ) {
+                method_h->set_next_runnable(
+                    reinterpret_cast<sc_method_handle>( static_cast<uintptr_t>( 1 ) ) );
+                tl_blood_fast_notify_methods->push_back(
+                    static_cast<uint64_t>( reinterpret_cast<uintptr_t>( method_h ) ) );
+            } else
+#endif
+            {
+                method_h->trigger_static();
+            }
         } while( -- i >= 0 );
     }
 

@@ -43,6 +43,7 @@ extern SC_FAST_TLS sc_simcontext*          tl_blood_fast_delta_simc;
 extern SC_FAST_TLS std::vector<sc_event*>* tl_blood_fast_delta_vec;
 extern SC_FAST_TLS sc_simcontext*          tl_blood_fast_notify_simc;
 extern SC_FAST_TLS std::vector<uint64_t>*  tl_blood_fast_notify_threads;
+extern SC_FAST_TLS std::vector<uint64_t>*  tl_blood_fast_notify_methods;
 
 class sc_blood_bridge
 {
@@ -260,6 +261,11 @@ private:
     std::vector<uint64_t>    m_xfer_timed_ets;
     std::vector<uint64_t>    m_xfer_threads;
     std::vector<uint64_t>    m_xfer_methods;
+    bool                     m_has_step_methods = false;
+    bool                     m_in_step_1t_eval = false;
+    std::vector<uint64_t>    m_step_cur_methods;
+    std::vector<uint64_t>    m_step_imm_methods;
+    std::vector<uint64_t>    m_step_imm_threads;
     sc_event_timed*          m_pending_timestep_et;
     alignas(64) uint64_t     m_ex[18];
 

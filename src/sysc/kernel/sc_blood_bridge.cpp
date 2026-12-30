@@ -34,6 +34,7 @@ SC_FAST_TLS sc_simcontext*          tl_blood_fast_delta_simc     = nullptr;
 SC_FAST_TLS std::vector<sc_event*>* tl_blood_fast_delta_vec      = nullptr;
 SC_FAST_TLS sc_simcontext*          tl_blood_fast_notify_simc    = nullptr;
 SC_FAST_TLS std::vector<uint64_t>*  tl_blood_fast_notify_threads = nullptr;
+SC_FAST_TLS std::vector<uint64_t>*  tl_blood_fast_notify_methods = nullptr;
 
 namespace {
 
@@ -308,6 +309,7 @@ bool sc_blood_bridge::try_chain_next_delta_in_cor(
     m_batching_notify_pushes = true;
     tl_blood_fast_notify_simc = m_simc;
     tl_blood_fast_notify_threads = &m_notify_thread_ptrs;
+    tl_blood_fast_notify_methods = &m_notify_method_ptrs;
     try {
         sc_event** local_evs = wb.delta_evs.data();
         const std::size_t ln = wb.delta_evs.size();
@@ -348,9 +350,17 @@ bool sc_blood_bridge::try_chain_next_delta_in_cor(
         exit_rc = 5; // STEP_FUSED_STOP_OR_PAUSE
         return false;
     }
-    if (SC_UNLIKELY_(nm > 0u || m_saw_blood_push)) {
+    if (SC_UNLIKELY_(m_saw_blood_push)) {
         flush_notify_pushes();
         exit_rc = 6; // STEP_FUSED_NEED_CRUNCH
+        return false;
+    }
+    if (SC_UNLIKELY_(nm > 0u)) {
+        m_step_cur_methods.swap(m_notify_method_ptrs);
+        m_notify_method_ptrs.clear();
+        m_xfer_threads.swap(m_notify_thread_ptrs);
+        m_notify_thread_ptrs.clear();
+        exit_rc = 8; // STEP_CHAIN_HAS_METHODS (handled directly in cb_step_1t, 0 FFI!)
         return false;
     }
     if (nt == 0u) {
@@ -409,24 +419,196 @@ int32_t sc_blood_bridge::cb_step_1t(
                             !simc->m_stage_cb_registry->has_update_callbacks() &&
                             simc->sched_profiler() == nullptr);
 
+    bridge->m_step_cur_methods.clear();
+    bridge->m_step_imm_methods.clear();
+    bridge->m_step_imm_threads.clear();
+    if (bridge->m_has_step_methods) {
+        bridge->m_has_step_methods = false;
+        bridge->m_step_cur_methods.swap(bridge->m_xfer_methods);
+        bridge->m_xfer_methods.clear();
+    }
+
+    auto flush_step_1t_queues_to_blood = [&]() noexcept {
+        bridge->m_in_step_1t_eval = false;
+        if (!bridge->m_step_cur_methods.empty()) {
+            for (uint64_t mp : bridge->m_step_cur_methods) {
+                if (mp != 0u) {
+                    (void)sc_blood_sched_push_method(bridge->m_handle, mp, 0u);
+                }
+            }
+            bridge->m_step_cur_methods.clear();
+        }
+        if (!bridge->m_step_imm_methods.empty()) {
+            for (uint64_t mp : bridge->m_step_imm_methods) {
+                if (mp != 0u) {
+                    (void)sc_blood_sched_push_method(bridge->m_handle, mp, 0u);
+                }
+            }
+            bridge->m_step_imm_methods.clear();
+        }
+        if (!bridge->m_step_imm_threads.empty()) {
+            for (uint64_t tp : bridge->m_step_imm_threads) {
+                if (tp != 0u) {
+                    (void)sc_blood_sched_push_thread(bridge->m_handle, tp, 0u, 0u);
+                }
+            }
+            bridge->m_step_imm_threads.clear();
+        }
+    };
+
     while (true) {
         simc->m_execution_phase = sc_simcontext::phase_evaluate;
         bridge->m_saw_blood_push = false;
         bridge->begin_wave(false);
+        bridge->m_in_step_1t_eval = true;
 
+        bool ran_any = false;
         int32_t chained_exit_rc = 0;
-        int32_t rc = simc->blood_run_threads_batch_1t_chained(
-            cur_procs, cur_len, can_chain, deltas_done, wakeups_done, chained_exit_rc);
-        if (SC_UNLIKELY_(rc != 0)) {
-            if (deltas_done == 0u) {
-                return rc;
+
+        // 1. EVALUATION PHASE (handles BOTH SC_METHODs and SC_THREADs + immediate notifies, 0 FFI!)
+        while (true) {
+            // 1a. Execute pending SC_METHODs (draining immediate-notified methods first)
+            if (!bridge->m_step_cur_methods.empty()) {
+                const bool has_prof = (simc->sched_profiler() != nullptr);
+                while (!bridge->m_step_cur_methods.empty()) {
+                    const std::size_t nm_run = bridge->m_step_cur_methods.size();
+                    for (std::size_t i = 0; i < nm_run; ++i) {
+                        uint64_t mp = bridge->m_step_cur_methods[i];
+                        if (SC_UNLIKELY_(mp == 0u)) {
+                            continue;
+                        }
+                        bridge->m_step_cur_methods[i] = 0u;
+                        auto* mh = reinterpret_cast<sc_method_handle>(static_cast<uintptr_t>(mp));
+                        ran_any = true;
+                        wakeups_done++;
+                        mh->set_next_runnable(nullptr);
+                        simc->set_curr_proc(static_cast<sc_process_b*>(mh));
+                        if (SC_UNLIKELY_(has_prof)) simc->sched_profiler()->on_method_begin(mh);
+                        bool ok = mh->run_process();
+                        if (SC_UNLIKELY_(has_prof)) simc->sched_profiler()->on_method_end(mh);
+                        if (SC_UNLIKELY_(!ok)) {
+                            simc->reset_curr_proc();
+                            bridge->m_in_step_1t_eval = false;
+                            bridge->m_step_cur_methods.clear();
+                            bridge->m_step_imm_methods.clear();
+                            bridge->m_step_imm_threads.clear();
+                            tl_blood_fast_delta_simc = nullptr;
+                            tl_blood_fast_delta_vec = nullptr;
+                            tl_blood_bridge = nullptr;
+                            tl_blood_worker_id = -1;
+                            bridge->flush_worker_batches();
+                            return 1;
+                        }
+                        if (SC_UNLIKELY_(simc->m_forced_stop.load(std::memory_order_relaxed) &&
+                                         sc_get_stop_mode() == SC_STOP_IMMEDIATE)) {
+                            simc->reset_curr_proc();
+                            bridge->m_in_step_1t_eval = false;
+                            bridge->m_step_cur_methods.clear();
+                            bridge->m_step_imm_methods.clear();
+                            bridge->m_step_imm_threads.clear();
+                            tl_blood_fast_delta_simc = nullptr;
+                            tl_blood_fast_delta_vec = nullptr;
+                            tl_blood_bridge = nullptr;
+                            tl_blood_worker_id = -1;
+                            pack_timed_to_ex(bridge->m_worker_batches[0]);
+                            return 2;
+                        }
+                    }
+                    bridge->m_step_cur_methods.clear();
+                    if (!bridge->m_step_imm_methods.empty()) {
+                        bridge->m_step_cur_methods.swap(bridge->m_step_imm_methods);
+                    }
+                }
+                simc->reset_curr_proc();
             }
-            ex[EX_DELTA_ADD] = deltas_done;
-            ex[EX_WAKE_ADD] = wakeups_done;
-            if (rc == 1 || rc == 2) {
-                return rc;
+
+            // Append any immediate threads woken by SC_METHODs to this wave's thread queue
+            // (exact IEEE 1666: threads woken during method wave run in the same thread toggle)
+            if (!bridge->m_step_imm_threads.empty()) {
+                if (cur_len == 0u) {
+                    bridge->m_xfer_threads.swap(bridge->m_step_imm_threads);
+                    bridge->m_step_imm_threads.clear();
+                } else {
+                    if (cur_procs != bridge->m_xfer_threads.data()) {
+                        bridge->m_xfer_threads.assign(cur_procs, cur_procs + cur_len);
+                    }
+                    bridge->m_xfer_threads.insert(
+                        bridge->m_xfer_threads.end(),
+                        bridge->m_step_imm_threads.begin(),
+                        bridge->m_step_imm_threads.end());
+                    bridge->m_step_imm_threads.clear();
+                }
+                cur_procs = bridge->m_xfer_threads.data();
+                cur_len = bridge->m_xfer_threads.size();
             }
-            return 7; // STEP_CONTINUE_EMPTY_EVAL
+
+            // 1b. Execute pending SC_THREADs
+            if (cur_len > 0u) {
+                const bool allow_cor_chain = can_chain &&
+                                             bridge->m_step_imm_methods.empty() &&
+                                             bridge->m_step_imm_threads.empty();
+                int32_t rc = simc->blood_run_threads_batch_1t_chained(
+                    cur_procs, cur_len, allow_cor_chain, deltas_done, wakeups_done, chained_exit_rc);
+                cur_len = 0u;
+                cur_procs = nullptr;
+                if (SC_UNLIKELY_(rc != 0)) {
+                    if (rc == 1 || rc == 2) {
+                        bridge->m_in_step_1t_eval = false;
+                        bridge->m_step_cur_methods.clear();
+                        bridge->m_step_imm_methods.clear();
+                        bridge->m_step_imm_threads.clear();
+                        tl_blood_fast_delta_simc = nullptr;
+                        tl_blood_fast_delta_vec = nullptr;
+                        tl_blood_bridge = nullptr;
+                        tl_blood_worker_id = -1;
+                        if (deltas_done > 0u) {
+                            ex[EX_DELTA_ADD] = deltas_done;
+                            ex[EX_WAKE_ADD] = wakeups_done;
+                        }
+                        return rc;
+                    }
+                    // rc == STEP_SKIPPED (3): thread(s) had no coroutine; only empty if no methods ran
+                    if (!ran_any && bridge->m_step_imm_methods.empty() &&
+                        bridge->m_step_imm_threads.empty()) {
+                        flush_step_1t_queues_to_blood();
+                        if (deltas_done == 0u) {
+                            return rc;
+                        }
+                        ex[EX_DELTA_ADD] = deltas_done;
+                        ex[EX_WAKE_ADD] = wakeups_done;
+                        return 7; // STEP_CONTINUE_EMPTY_EVAL
+                    }
+                } else {
+                    ran_any = true;
+                }
+                if (chained_exit_rc != 0) {
+                    break;
+                }
+            }
+
+            // Drain any immediate notifications emitted during thread execution
+            if (!bridge->m_step_imm_methods.empty()) {
+                bridge->m_step_cur_methods.swap(bridge->m_step_imm_methods);
+            }
+            if (!bridge->m_step_imm_threads.empty()) {
+                bridge->m_xfer_threads.swap(bridge->m_step_imm_threads);
+                bridge->m_step_imm_threads.clear();
+                cur_procs = bridge->m_xfer_threads.data();
+                cur_len = bridge->m_xfer_threads.size();
+            }
+            if (bridge->m_step_cur_methods.empty() && cur_len == 0u) {
+                break;
+            }
+        }
+
+        bridge->m_in_step_1t_eval = false;
+
+        if (chained_exit_rc == 8) {
+            // In-coroutine Notify Phase woke SC_METHOD(s) (+ optional SC_THREADs):
+            // continue immediately into next delta cycle with 0 FFI!
+            cur_procs = bridge->m_xfer_threads.empty() ? nullptr : bridge->m_xfer_threads.data();
+            cur_len = bridge->m_xfer_threads.size();
+            continue;
         }
         if (SC_LIKELY_(chained_exit_rc != 0)) {
             tl_blood_fast_delta_simc = nullptr;
@@ -441,6 +623,16 @@ int32_t sc_blood_bridge::cb_step_1t(
             return chained_exit_rc;
         }
 
+        if (SC_UNLIKELY_(!ran_any)) {
+            flush_step_1t_queues_to_blood();
+            if (deltas_done == 0u) {
+                return 3; // STEP_SKIPPED
+            }
+            ex[EX_DELTA_ADD] = deltas_done;
+            ex[EX_WAKE_ADD] = wakeups_done;
+            return 7; // STEP_CONTINUE_EMPTY_EVAL
+        }
+
         if (SC_UNLIKELY_(can_fuse == 0u ||
                          bridge->m_saw_blood_push ||
                          bridge->m_has_cross_cancels.load(std::memory_order_relaxed) ||
@@ -450,6 +642,7 @@ int32_t sc_blood_bridge::cb_step_1t(
                          simc->m_something_to_trace ||
                          simc->m_stage_cb_registry->has_update_callbacks() ||
                          simc->sched_profiler() != nullptr)) {
+            flush_step_1t_queues_to_blood();
             ex[EX_DELTA_ADD] = deltas_done;
             ex[EX_WAKE_ADD] = wakeups_done;
             return 0;
@@ -496,6 +689,7 @@ int32_t sc_blood_bridge::cb_step_1t(
         bridge->m_batching_notify_pushes = true;
         tl_blood_fast_notify_simc = simc;
         tl_blood_fast_notify_threads = &bridge->m_notify_thread_ptrs;
+        tl_blood_fast_notify_methods = &bridge->m_notify_method_ptrs;
         try {
             sc_event** local_evs = wb.delta_evs.data();
             const std::size_t ln = wb.delta_evs.size();
@@ -541,7 +735,7 @@ int32_t sc_blood_bridge::cb_step_1t(
             return 5; // STEP_FUSED_STOP_OR_PAUSE
         }
 
-        if (SC_UNLIKELY_(nm > 0u || bridge->m_saw_blood_push)) {
+        if (SC_UNLIKELY_(bridge->m_saw_blood_push)) {
             bridge->flush_notify_pushes();
             tl_blood_fast_delta_simc = nullptr;
             tl_blood_fast_delta_vec = nullptr;
@@ -551,7 +745,7 @@ int32_t sc_blood_bridge::cb_step_1t(
             return 6; // STEP_FUSED_NEED_CRUNCH
         }
 
-        if (nt == 0u) {
+        if (nt == 0u && nm == 0u) {
             tl_blood_fast_delta_simc = nullptr;
             tl_blood_fast_delta_vec = nullptr;
             tl_blood_bridge = nullptr;
@@ -560,11 +754,20 @@ int32_t sc_blood_bridge::cb_step_1t(
             return 4; // STEP_FUSED_DELTA_DONE
         }
 
-        // Chain immediately into next delta cycle's thread wave (0 FFI!)
-        bridge->m_xfer_threads.swap(bridge->m_notify_thread_ptrs);
-        bridge->m_notify_thread_ptrs.clear();
-        cur_procs = bridge->m_xfer_threads.data();
-        cur_len = nt;
+        // Chain immediately into next delta cycle (BOTH SC_METHODs and SC_THREADs, 0 FFI!)
+        if (nm > 0u) {
+            bridge->m_step_cur_methods.swap(bridge->m_notify_method_ptrs);
+            bridge->m_notify_method_ptrs.clear();
+        }
+        if (nt > 0u) {
+            bridge->m_xfer_threads.swap(bridge->m_notify_thread_ptrs);
+            bridge->m_notify_thread_ptrs.clear();
+            cur_procs = bridge->m_xfer_threads.data();
+            cur_len = nt;
+        } else {
+            cur_procs = nullptr;
+            cur_len = 0u;
+        }
     }
 }
 
@@ -617,6 +820,7 @@ int32_t sc_blood_bridge::cb_trigger_timed_one(
     bridge->m_batching_notify_pushes = true;
     tl_blood_fast_notify_simc = simc;
     tl_blood_fast_notify_threads = &bridge->m_notify_thread_ptrs;
+    tl_blood_fast_notify_methods = &bridge->m_notify_method_ptrs;
     try {
         e->trigger();
     } catch (...) {
@@ -649,11 +853,12 @@ int32_t sc_blood_bridge::cb_trigger_timed_one(
     } else {
         ex[EX_METHODS_PTR] = 0u;
     }
-    if (SC_LIKELY_(nt > 0u && nm == 0u && !bridge->m_saw_blood_push &&
+    if (SC_LIKELY_((nt > 0u || nm > 0u) && !bridge->m_saw_blood_push &&
                    bridge->m_worker_batches[0].timed_times.empty() &&
                    !simc->m_forced_stop.load(std::memory_order_relaxed) &&
                    !simc->m_paused.load(std::memory_order_relaxed))) {
-        return 2; // 1T direct fast handoff to step_1t
+        bridge->m_has_step_methods = (nm > 0u);
+        return 2; // 1T direct fast handoff to step_1t (threads + methods)
     }
     return 1;
 }
@@ -700,6 +905,7 @@ int32_t sc_blood_bridge::cb_trigger_timed(
     if (is_1t) {
         tl_blood_fast_notify_simc = simc;
         tl_blood_fast_notify_threads = &bridge->m_notify_thread_ptrs;
+        tl_blood_fast_notify_methods = &bridge->m_notify_method_ptrs;
     }
     try {
         for (std::size_t i = 0; i < len; ++i) {
@@ -741,11 +947,12 @@ int32_t sc_blood_bridge::cb_trigger_timed(
         } else {
             ex[EX_METHODS_PTR] = 0u;
         }
-        if (SC_LIKELY_(nt > 0u && nm == 0u && !bridge->m_saw_blood_push &&
+        if (SC_LIKELY_((nt > 0u || nm > 0u) && !bridge->m_saw_blood_push &&
                        bridge->m_worker_batches[0].timed_times.empty() &&
                        !simc->m_forced_stop.load(std::memory_order_relaxed) &&
                        !simc->m_paused.load(std::memory_order_relaxed))) {
-            return 2; // 1T direct fast handoff to step_1t
+            bridge->m_has_step_methods = (nm > 0u);
+            return 2; // 1T direct fast handoff to step_1t (threads + methods)
         }
         return 1;
     }
@@ -781,6 +988,7 @@ int32_t sc_blood_bridge::cb_trigger_events_batch(uint64_t simc_u64, const uint64
         if (bridge->m_num_threads <= 1u) {
             tl_blood_fast_notify_simc = simc;
             tl_blood_fast_notify_threads = &bridge->m_notify_thread_ptrs;
+            tl_blood_fast_notify_methods = &bridge->m_notify_method_ptrs;
         }
     }
     int32_t flags = 0;
@@ -1358,6 +1566,9 @@ bool sc_blood_bridge::runnable_is_empty() const
     if (!m_async_staged_threads.empty() || !m_async_staged_methods.empty()) {
         return false;
     }
+    if (!m_step_cur_methods.empty() || !m_step_imm_methods.empty() || !m_step_imm_threads.empty()) {
+        return false;
+    }
     if (sc_simcontext::blood_cor_batch_has_pending()) {
         return false;
     }
@@ -1398,6 +1609,12 @@ void sc_blood_bridge::push_method(sc_method_handle method_h, bool front)
             static_cast<uint64_t>(reinterpret_cast<uintptr_t>(method_h)));
         return;
     }
+    if (SC_LIKELY_(m_in_step_1t_eval && !front && m_num_threads <= 1u)) {
+        method_h->set_next_runnable(queued_method_sentinel());
+        m_step_imm_methods.push_back(
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(method_h)));
+        return;
+    }
     m_saw_blood_push = true;
     conditional_lock lock(m_mutex, m_in_parallel_wave.load(std::memory_order_acquire));
     ensure_blood_thread();
@@ -1421,10 +1638,23 @@ void sc_blood_bridge::execute_method_next(sc_method_handle method_h)
 
 void sc_blood_bridge::remove_method(sc_method_handle method_h)
 {
+    const uint64_t ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(method_h));
+    if (m_in_step_1t_eval) {
+        bool found_local = false;
+        for (uint64_t& mp : m_step_cur_methods) {
+            if (mp == ptr) { mp = 0u; found_local = true; }
+        }
+        for (uint64_t& mp : m_step_imm_methods) {
+            if (mp == ptr) { mp = 0u; found_local = true; }
+        }
+        if (found_local) {
+            method_h->set_next_runnable(nullptr);
+            return;
+        }
+    }
     m_saw_blood_push = true;
     conditional_lock lock(m_mutex, m_in_parallel_wave.load(std::memory_order_acquire));
     ensure_blood_thread();
-    auto ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(method_h));
     (void)sc_blood_sched_remove_method(m_handle, ptr);
     method_h->set_next_runnable(nullptr);
 }
@@ -1475,6 +1705,12 @@ void sc_blood_bridge::push_thread(sc_thread_handle thread_h, bool front)
     if (!front && m_num_threads <= 1u && sc_simcontext::blood_cor_batch_push_next_wave(thread_h)) {
         return;
     }
+    if (SC_LIKELY_(m_in_step_1t_eval && !front && m_num_threads <= 1u)) {
+        thread_h->set_next_runnable(queued_thread_sentinel());
+        m_step_imm_threads.push_back(
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(thread_h)));
+        return;
+    }
     m_saw_blood_push = true;
     const uint64_t island_id = (m_num_threads >= 2u) ? resolve_island_id(thread_h) : 0u;
     conditional_lock lock(m_mutex, m_in_parallel_wave.load(std::memory_order_acquire));
@@ -1503,10 +1739,23 @@ void sc_blood_bridge::execute_thread_next(sc_thread_handle thread_h)
 void sc_blood_bridge::remove_thread(sc_thread_handle thread_h)
 {
     sc_simcontext::blood_cor_batch_remove(thread_h);
+    const uint64_t ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(thread_h));
+    if (m_in_step_1t_eval) {
+        bool found_local = false;
+        for (uint64_t& tp : m_xfer_threads) {
+            if (tp == ptr) { tp = 0u; found_local = true; }
+        }
+        for (uint64_t& tp : m_step_imm_threads) {
+            if (tp == ptr) { tp = 0u; found_local = true; }
+        }
+        if (found_local) {
+            thread_h->set_next_runnable(nullptr);
+            return;
+        }
+    }
     m_saw_blood_push = true;
     conditional_lock lock(m_mutex, m_in_parallel_wave.load(std::memory_order_acquire));
     ensure_blood_thread();
-    auto ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(thread_h));
     (void)sc_blood_sched_remove_thread(m_handle, ptr);
     thread_h->set_next_runnable(nullptr);
 }
@@ -1778,6 +2027,7 @@ bool sc_blood_bridge::trigger_timed_events_at(const sc_time& t)
     if (m_num_threads <= 1u) {
         tl_blood_fast_notify_simc = m_simc;
         tl_blood_fast_notify_threads = &m_notify_thread_ptrs;
+        tl_blood_fast_notify_methods = &m_notify_method_ptrs;
     }
     try {
         uint64_t batch[64];
