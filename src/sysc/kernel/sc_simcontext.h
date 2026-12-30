@@ -104,6 +104,9 @@ extern SC_API thread_local sc_process_b*     sc_tl_current_writer;
 extern SC_API std::atomic<bool>              g_sc_mt_wave_active;
 // True only while a Blood timestep-synchronized async-delta MT worker phase is executing.
 extern SC_API std::atomic<bool>              g_sc_async_mt_active;
+// True only while a Blood quantum-decoupled subsystem MT simulation is executing.
+extern SC_API std::atomic<bool>              g_sc_quantum_mt_active;
+extern SC_API thread_local uint64_t          tl_sc_worker_time_val;
 
 enum sc_stop_mode {          // sc_stop modes:
     SC_STOP_FINISH_DELTA,
@@ -672,6 +675,11 @@ inline
 const sc_time&
 sc_simcontext::time_stamp() const
 {
+    if ( SC_UNLIKELY_( g_sc_quantum_mt_active.load( std::memory_order_relaxed ) ) ) {
+        static thread_local sc_time tl_worker_time;
+        tl_worker_time = sc_time::from_value( tl_sc_worker_time_val );
+        return tl_worker_time;
+    }
     return m_curr_time;
 }
 

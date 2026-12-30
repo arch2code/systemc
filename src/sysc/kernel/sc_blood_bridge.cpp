@@ -25,6 +25,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <string>
 #include <thread>
 
@@ -65,7 +67,20 @@ uint32_t parse_blood_mode()
     if (std::strcmp(env, "async") == 0) {
         return 3u; // MODE_ASYNC (timestep-synchronized pinned workers)
     }
+    if (std::strcmp(env, "quantum") == 0) {
+        return 4u; // MODE_QUANTUM (quantum-decoupled subsystem MT)
+    }
     return 1u; // MODE_BLOCK
+}
+
+uint64_t parse_quantum_ns()
+{
+    const char* env = std::getenv("SC_BLOOD_QUANTUM_NS");
+    if (!env || !env[0]) {
+        return 2000u; // 2 us default sliding quantum window
+    }
+    long long v = std::atoll(env);
+    return (v >= 0) ? static_cast<uint64_t>(v) : 2000u;
 }
 
 uint32_t parse_partition_mode()
@@ -1031,7 +1046,7 @@ int32_t sc_blood_bridge::cb_trigger_events_batch(uint64_t simc_u64, const uint64
         if (!bridge->m_notify_thread_ptrs.empty() || !bridge->m_notify_method_ptrs.empty()) {
             flags |= 16; // STATUS_HAS_MORE
         }
-        if (!(bridge->m_mode == 3u && bridge->m_num_threads >= 2u)) {
+        if (!((bridge->m_mode == 3u || bridge->m_mode == 4u) && bridge->m_num_threads >= 2u)) {
             bridge->flush_notify_pushes();
         }
     }
@@ -1075,9 +1090,10 @@ sc_blood_bridge::sc_blood_bridge(sc_simcontext* simc)
     , m_has_cross_cancels(false)
     , m_has_destroyed_imm(false)
     , m_partition_mode(parse_partition_mode())
+    , m_quantum_ns(parse_quantum_ns())
 {
     ensure_blood_thread();
-    m_handle = sc_blood_sched_create(m_mode == 3u ? 1u : m_mode, m_num_threads);
+    m_handle = sc_blood_sched_create((m_mode == 3u || m_mode == 4u) ? 1u : m_mode, m_num_threads);
     check_blood_trap("sc_blood_sched_create");
     sc_assert(m_handle != 0);
 
@@ -1593,7 +1609,7 @@ void sc_blood_bridge::push_method(sc_method_handle method_h, bool front)
         }
         return;
     }
-    if (SC_UNLIKELY_(m_mode == 3u && m_num_threads >= 2u && !m_batching_notify_pushes)) {
+    if (SC_UNLIKELY_((m_mode == 3u || m_mode == 4u) && m_num_threads >= 2u && !m_batching_notify_pushes)) {
         method_h->set_next_runnable(queued_method_sentinel());
         if (front) {
             m_async_staged_methods.insert(m_async_staged_methods.begin(), method_h);
@@ -1684,7 +1700,7 @@ void sc_blood_bridge::push_thread(sc_thread_handle thread_h, bool front)
         }
         return;
     }
-    if (SC_UNLIKELY_(m_mode == 3u && m_num_threads >= 2u && !m_batching_notify_pushes)) {
+    if (SC_UNLIKELY_((m_mode == 3u || m_mode == 4u) && m_num_threads >= 2u && !m_batching_notify_pushes)) {
         thread_h->set_next_runnable(queued_thread_sentinel());
         if (front) {
             m_async_staged_threads.insert(m_async_staged_threads.begin(), thread_h);
@@ -1887,7 +1903,7 @@ void sc_blood_bridge::drain_delta_events()
     auto trig_fn  = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&blood_cb_trigger_events_batch));
     (void)sc_blood_sched_drain_delta_events(m_handle, simc_u64, trig_fn);
     check_blood_trap("sc_blood_sched_drain_delta_events");
-    if (m_mode == 3u && m_num_threads >= 2u && !already_batching) {
+    if ((m_mode == 3u || m_mode == 4u) && m_num_threads >= 2u && !already_batching) {
         m_batching_notify_pushes = false;
         for (uint64_t p : m_notify_thread_ptrs) {
             m_async_staged_threads.push_back(
@@ -1911,6 +1927,14 @@ void sc_blood_bridge::add_timed_event(sc_event_timed* et)
 {
     uint64_t t_val = et->notify_time().value();
     auto ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(et));
+    if (SC_UNLIKELY_(g_sc_quantum_mt_active.load(std::memory_order_relaxed))) {
+        if (tl_blood_bridge == this && tl_blood_worker_id >= 0) {
+            auto* aw = m_async_workers[static_cast<std::size_t>(tl_blood_worker_id)];
+            aw->local_timed_heap.push_back(local_timed_entry{t_val, et});
+            std::push_heap(aw->local_timed_heap.begin(), aw->local_timed_heap.end(), std::greater<local_timed_entry>{});
+            return;
+        }
+    }
     if (SC_UNLIKELY_(g_sc_async_mt_active.load(std::memory_order_relaxed))) {
         if (tl_blood_bridge == this && tl_blood_worker_id >= 0) {
             auto* aw = m_async_workers[static_cast<std::size_t>(tl_blood_worker_id)];
@@ -2088,7 +2112,7 @@ static CrunchCallbacks make_crunch_callbacks(bool has_profiler, uint64_t* ex_buf
 void sc_blood_bridge::crunch(bool once)
 {
     ensure_blood_thread();
-    if (m_mode == 3u && m_num_threads >= 2u) {
+    if ((m_mode == 3u || m_mode == 4u) && m_num_threads >= 2u) {
         if (once) {
             crunch_async_once();
         } else {
@@ -2112,6 +2136,10 @@ void sc_blood_bridge::crunch(bool once)
 void sc_blood_bridge::simulate(const sc_time& until_t)
 {
     ensure_blood_thread();
+    if (m_mode == 4u && m_num_threads >= 2u) {
+        simulate_quantum(until_t);
+        return;
+    }
     if (m_mode == 3u && m_num_threads >= 2u) {
         simulate_async(until_t);
         return;
@@ -2282,20 +2310,102 @@ void sc_blood_bridge::assign_async_workers()
                 if (a.procs != b.procs) return a.procs > b.procs;
                 return a.first_island < b.first_island;
             });
-            std::vector<std::size_t> worker_load(w, 0);
-            for (const auto& g : groups) {
-                uint32_t best_w = 0;
-                for (uint32_t wi = 1; wi < w; ++wi) {
-                    if (worker_load[wi] < worker_load[best_w]) best_w = wi;
+            // Optional explicit subsystem-to-worker pinning map:
+            // SC_BLOOD_SUBSYS_MAP="uFTL,uDRAM;uFlash;uNVMe,uMisc;uPCIe,uTransform,uHostTransferAscari,external"
+            std::vector<std::vector<std::string>> map_rules;
+            if (const char* sm = std::getenv("SC_BLOOD_SUBSYS_MAP"); sm != nullptr && sm[0] != '\0') {
+                std::string s(sm);
+                std::size_t pos = 0;
+                while (pos <= s.size()) {
+                    std::size_t semi = s.find(';', pos);
+                    std::string part = (semi == std::string::npos) ? s.substr(pos) : s.substr(pos, semi - pos);
+                    std::vector<std::string> toks;
+                    std::size_t cpos = 0;
+                    while (cpos <= part.size()) {
+                        std::size_t comma = part.find(',', cpos);
+                        std::string tok = (comma == std::string::npos) ? part.substr(cpos) : part.substr(cpos, comma - cpos);
+                        if (!tok.empty()) toks.push_back(tok);
+                        if (comma == std::string::npos) break;
+                        cpos = comma + 1;
+                    }
+                    map_rules.push_back(std::move(toks));
+                    if (semi == std::string::npos) break;
+                    pos = semi + 1;
                 }
-                worker_load[best_w] += g.procs;
-                for (uint64_t isl : g.member_islands) {
-                    m_island_to_worker[isl] = static_cast<int32_t>(best_w);
+            }
+
+            std::vector<std::size_t> worker_load(w, 0);
+            auto match_rules = [&](const char* full_name, uint32_t& out_w) -> bool {
+                if (map_rules.empty() || full_name == nullptr) return false;
+                const char* dot = std::strrchr(full_name, '.');
+                const char* leaf = (dot != nullptr) ? (dot + 1) : full_name;
+                // Pass 1: exact or substring match on leaf module name (most specific)
+                std::size_t best_len = 0;
+                uint32_t winner = 0;
+                for (uint32_t wi = 0; wi < w && wi < map_rules.size(); ++wi) {
+                    for (const auto& tok : map_rules[wi]) {
+                        if (std::strcmp(leaf, tok.c_str()) == 0) {
+                            out_w = wi;
+                            return true;
+                        }
+                        if (tok.size() > best_len && std::strstr(leaf, tok.c_str()) != nullptr) {
+                            best_len = tok.size();
+                            winner = wi;
+                        }
+                    }
+                }
+                if (best_len > 0) {
+                    out_w = winner;
+                    return true;
+                }
+                // Pass 2: match on full hierarchical path (e.g. parent subsystem name)
+                for (uint32_t wi = 0; wi < w && wi < map_rules.size(); ++wi) {
+                    for (const auto& tok : map_rules[wi]) {
+                        if (tok.size() > best_len && std::strstr(full_name, tok.c_str()) != nullptr) {
+                            best_len = tok.size();
+                            winner = wi;
+                        }
+                    }
+                }
+                if (best_len > 0) {
+                    out_w = winner;
+                    return true;
+                }
+                return false;
+            };
+            for (const auto& g : groups) {
+                uint32_t grp_w = 0;
+                bool grp_matched = match_rules(g.key ? g.key->name() : nullptr, grp_w);
+                if (!grp_matched) {
+                    for (uint32_t wi = 1; wi < w; ++wi) {
+                        if (worker_load[wi] < worker_load[grp_w]) grp_w = wi;
+                    }
+                }
+                bool split_any = false;
+                if (!map_rules.empty()) {
+                    for (uint64_t isl : g.member_islands) {
+                        const sc_module* lm = island_to_mod[isl];
+                        uint32_t mw = grp_w;
+                        if (lm != nullptr && match_rules(lm->name(), mw) && mw != grp_w) {
+                            split_any = true;
+                        }
+                        worker_load[mw] += island_proc_count[isl];
+                        m_island_to_worker[isl] = static_cast<int32_t>(mw);
+                        if (m_async_stats && mw != grp_w) {
+                            std::fprintf(stderr, "  [subsys override] W%u <= %s (%zu procs)\n",
+                                mw, lm ? lm->name() : "<root>", island_proc_count[isl]);
+                        }
+                    }
+                } else {
+                    worker_load[grp_w] += g.procs;
+                    for (uint64_t isl : g.member_islands) {
+                        m_island_to_worker[isl] = static_cast<int32_t>(grp_w);
+                    }
                 }
                 if (m_async_stats) {
-                    std::fprintf(stderr, "  [subsys depth=%zu] W%u <= %s (%zu procs, %zu modules)\n",
-                        chosen_depth, best_w, g.key ? g.key->name() : "<root>",
-                        g.procs, g.member_islands.size());
+                    std::fprintf(stderr, "  [subsys depth=%zu] W%u <= %s (%zu procs, %zu modules%s)\n",
+                        chosen_depth, grp_w, g.key ? g.key->name() : "<root>",
+                        g.procs, g.member_islands.size(), split_any ? ", split" : "");
                 }
             }
         }
@@ -2405,7 +2515,11 @@ void sc_blood_bridge::ensure_async_pool()
                     }
                 }
                 last_gen = gen;
-                async_run_worker_timestep(my_w);
+                if (m_mode == 4u && g_sc_quantum_mt_active.load(std::memory_order_acquire)) {
+                    quantum_run_worker(my_w);
+                } else {
+                    async_run_worker_timestep(my_w);
+                }
                 m_async_workers[static_cast<std::size_t>(my_w)]->done_gen.store(gen, std::memory_order_release);
             }
             tl_blood_bridge = nullptr;
@@ -2429,7 +2543,7 @@ void sc_blood_bridge::report_async_stats() const noexcept
     for (std::size_t i = 0; i < m_async_workers.size(); ++i) {
         const auto* aw = m_async_workers[i];
         std::fprintf(stderr,
-            "  W%zu: batches=%llu threads=%llu local_evs=%llu priv_evs=%llu remote_sent=%llu inbox_evs=%llu spins=%llu\n",
+            "  W%zu: batches=%llu threads=%llu local_evs=%llu priv_evs=%llu remote_sent=%llu inbox_evs=%llu spins=%llu local_ts=%llu q_waits=%llu\n",
             i,
             static_cast<unsigned long long>(aw->stat_batches),
             static_cast<unsigned long long>(aw->stat_threads),
@@ -2437,7 +2551,9 @@ void sc_blood_bridge::report_async_stats() const noexcept
             static_cast<unsigned long long>(aw->stat_private_evs),
             static_cast<unsigned long long>(aw->stat_remote_sent),
             static_cast<unsigned long long>(aw->stat_inbox_evs),
-            static_cast<unsigned long long>(aw->stat_spin_iters));
+            static_cast<unsigned long long>(aw->stat_spin_iters),
+            static_cast<unsigned long long>(aw->stat_local_timesteps),
+            static_cast<unsigned long long>(aw->stat_quantum_waits));
     }
 }
 
@@ -2629,14 +2745,15 @@ void sc_blood_bridge::async_spsc_send(int32_t src_w, int32_t dst_w, sc_event* e,
     spsc_ring& r = m_spsc_rings[static_cast<std::size_t>(src_w) * W + static_cast<std::size_t>(dst_w)];
     const uint64_t t = r.tail.load(std::memory_order_relaxed);
     const uint64_t h = r.head.load(std::memory_order_acquire);
+    const uint64_t stime = g_sc_quantum_mt_active.load(std::memory_order_relaxed) ? tl_sc_worker_time_val : 0ULL;
     if (SC_LIKELY_(t - h < SPSC_CAP)) {
-        r.buf[t & SPSC_MASK] = deferred_imm{e, notifier};
+        r.buf[t & SPSC_MASK] = deferred_imm{e, notifier, stime};
         r.tail.store(t + 1, std::memory_order_release);
         return;
     }
     auto* aw = m_async_workers[static_cast<std::size_t>(dst_w)];
     spin_acquire(aw->inbox_lock);
-    aw->inbox_evs.push_back(deferred_imm{e, notifier});
+    aw->inbox_evs.push_back(deferred_imm{e, notifier, stime});
     aw->has_inbox.store(true, std::memory_order_release);
     spin_release(aw->inbox_lock);
 }
@@ -3407,6 +3524,502 @@ void sc_blood_bridge::simulate_async(const sc_time& until_t)
         if (exit_sim) {
             break;
         }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Quantum-Decoupled Subsystem MT Engine (SC_BLOOD_MODE=quantum, Mode 4)
+// ----------------------------------------------------------------------------
+
+void sc_blood_bridge::quantum_fire_local_timed_up_to(
+    int32_t my_w, async_worker& aw, uint64_t target_t) noexcept
+{
+    const uint64_t my_bit = 1ULL << static_cast<unsigned>(my_w);
+    uint64_t sent_mask = 0ULL;
+    while (!aw.local_timed_heap.empty()) {
+        local_timed_entry top = aw.local_timed_heap.front();
+        if (top.et->event() == nullptr) {
+            delete top.et;
+            std::pop_heap(aw.local_timed_heap.begin(), aw.local_timed_heap.end(), std::greater<local_timed_entry>{});
+            aw.local_timed_heap.pop_back();
+            continue;
+        }
+        if (top.time > target_t) {
+            break;
+        }
+        std::pop_heap(aw.local_timed_heap.begin(), aw.local_timed_heap.end(), std::greater<local_timed_entry>{});
+        aw.local_timed_heap.pop_back();
+        if (top.time > aw.cur_time) {
+            aw.cur_time = top.time;
+            tl_sc_worker_time_val = aw.cur_time;
+            aw.local_time.store(aw.cur_time, std::memory_order_release);
+            aw.stat_local_timesteps++;
+        }
+        sc_event* ev = top.et->event();
+        delete top.et;
+        if (ev != nullptr) {
+            uint64_t seen = ev->trigger_for_worker(my_w, this, /*clear_notify=*/true, nullptr);
+            if (seen != (1ULL << 63)) {
+                aw.stat_local_evs++;
+                uint64_t remote = (seen | get_event_workers(ev, seen)) & ~my_bit;
+                if (remote != 0ULL) {
+                    sent_mask |= remote;
+                    while (remote != 0ULL) {
+                        const int32_t dst_w = static_cast<int32_t>(__builtin_ctzll(remote));
+                        remote &= (remote - 1ULL);
+                        aw.stat_remote_sent++;
+                        async_spsc_send(my_w, dst_w, ev, nullptr);
+                    }
+                }
+            } else {
+                aw.stat_private_evs++;
+            }
+        }
+    }
+    if (sent_mask != 0ULL) {
+        async_wake_workers(sent_mask);
+    }
+}
+
+void sc_blood_bridge::quantum_drain_inbox(
+    int32_t my_w, async_worker& aw, uint64_t until_val) noexcept
+{
+    const uint64_t notif_bit = 1ULL << (32u + static_cast<unsigned>(my_w));
+    if ((m_async_active_mask.load(std::memory_order_acquire) & notif_bit) == 0ULL &&
+        !aw.has_inbox.load(std::memory_order_acquire)) {
+        return;
+    }
+    m_async_active_mask.fetch_and(~notif_bit, std::memory_order_seq_cst);
+
+    const std::size_t W = m_async_workers.size();
+    const std::size_t dst = static_cast<std::size_t>(my_w);
+    const bool has_destroyed = m_has_destroyed_imm.load(std::memory_order_acquire);
+
+    for (std::size_t s = 0; s < W; ++s) {
+        if (s == dst) continue;
+        spsc_ring& r = m_spsc_rings[s * W + dst];
+        uint64_t h = r.head.load(std::memory_order_relaxed);
+        const uint64_t t = r.tail.load(std::memory_order_acquire);
+        if (h == t) continue;
+        aw.stat_inbox_evs += (t - h);
+        while (h != t) {
+            const deferred_imm item = r.buf[h & SPSC_MASK];
+            ++h;
+            if (item.ev == nullptr) continue;
+            if (SC_UNLIKELY_(has_destroyed)) {
+                sc_scoped_lock clk(m_cancel_mutex);
+                if (m_destroyed_imm_events.find(item.ev) != m_destroyed_imm_events.end()) {
+                    continue;
+                }
+            }
+            if (item.sender_time > aw.cur_time) {
+                const uint64_t cap_t = (item.sender_time <= until_val) ? item.sender_time : until_val;
+                if (!aw.local_timed_heap.empty() && aw.local_timed_heap.front().time <= cap_t) {
+                    quantum_fire_local_timed_up_to(my_w, aw, cap_t);
+                }
+                if (cap_t > aw.cur_time) {
+                    aw.cur_time = cap_t;
+                    tl_sc_worker_time_val = aw.cur_time;
+                    aw.local_time.store(aw.cur_time, std::memory_order_release);
+                }
+            }
+            (void)item.ev->trigger_for_worker(my_w, this, /*clear_notify=*/false, item.notifier);
+        }
+        r.head.store(h, std::memory_order_release);
+    }
+
+    if (SC_UNLIKELY_(aw.has_inbox.load(std::memory_order_acquire))) {
+        aw.drain_evs.clear();
+        aw.drain_threads.clear();
+        aw.drain_methods.clear();
+        {
+            spin_acquire(aw.inbox_lock);
+            aw.drain_evs.swap(aw.inbox_evs);
+            aw.drain_threads.swap(aw.inbox_threads);
+            aw.drain_methods.swap(aw.inbox_methods);
+            aw.has_inbox.store(false, std::memory_order_release);
+            spin_release(aw.inbox_lock);
+        }
+        if (!aw.drain_threads.empty()) {
+            aw.local_runnable.insert(aw.local_runnable.end(), aw.drain_threads.begin(), aw.drain_threads.end());
+        }
+        if (!aw.drain_methods.empty()) {
+            aw.local_methods.insert(aw.local_methods.end(), aw.drain_methods.begin(), aw.drain_methods.end());
+        }
+        if (!aw.drain_evs.empty()) {
+            aw.stat_inbox_evs += aw.drain_evs.size();
+            for (const auto& item : aw.drain_evs) {
+                if (item.ev == nullptr) continue;
+                if (SC_UNLIKELY_(has_destroyed)) {
+                    sc_scoped_lock clk(m_cancel_mutex);
+                    if (m_destroyed_imm_events.find(item.ev) != m_destroyed_imm_events.end()) {
+                        continue;
+                    }
+                }
+                if (item.sender_time > aw.cur_time) {
+                    const uint64_t cap_t = (item.sender_time <= until_val) ? item.sender_time : until_val;
+                    if (!aw.local_timed_heap.empty() && aw.local_timed_heap.front().time <= cap_t) {
+                        quantum_fire_local_timed_up_to(my_w, aw, cap_t);
+                    }
+                    if (cap_t > aw.cur_time) {
+                        aw.cur_time = cap_t;
+                        tl_sc_worker_time_val = aw.cur_time;
+                        aw.local_time.store(aw.cur_time, std::memory_order_release);
+                    }
+                }
+                (void)item.ev->trigger_for_worker(my_w, this, /*clear_notify=*/false, item.notifier);
+            }
+        }
+    }
+}
+
+void sc_blood_bridge::quantum_run_worker(int32_t my_w) noexcept
+{
+    async_worker& aw = *m_async_workers[static_cast<std::size_t>(my_w)];
+    const uint64_t my_bit = 1ULL << static_cast<unsigned>(my_w);
+    const uint64_t notif_bit = 1ULL << (32u + static_cast<unsigned>(my_w));
+    const uint64_t until_val = m_quantum_until_val;
+    const uint64_t q_ticks = m_quantum_ticks;
+    const std::size_t W = m_async_workers.size();
+
+    tl_sc_worker_time_val = aw.cur_time;
+    aw.local_time.store(aw.cur_time, std::memory_order_release);
+
+    while (true) {
+        quantum_drain_inbox(my_w, aw, until_val);
+        if ((!aw.local_runnable.empty() || !aw.local_methods.empty() ||
+             !aw.local_delta_evs.empty() || !aw.local_imm_evs.empty()) &&
+            SC_UNLIKELY_(aw.local_time.load(std::memory_order_relaxed) != aw.cur_time)) {
+            aw.local_time.store(aw.cur_time, std::memory_order_release);
+        }
+
+        if (SC_UNLIKELY_(!aw.local_methods.empty())) {
+            aw.cur_methods.swap(aw.local_methods);
+            aw.local_methods.clear();
+            for (sc_method_handle mh : aw.cur_methods) {
+                if (mh != nullptr) {
+                    int32_t rc = m_simc->blood_run_method(mh);
+                    if (SC_UNLIKELY_(rc != 0)) {
+                        m_async_abort.store(true, std::memory_order_release);
+                        break;
+                    }
+                }
+            }
+            aw.cur_methods.clear();
+        }
+
+        if (!aw.local_runnable.empty()) {
+            aw.cur_run.swap(aw.local_runnable);
+            aw.local_runnable.clear();
+            aw.stat_batches++;
+            aw.stat_threads += aw.cur_run.size();
+            int32_t rc = m_simc->blood_run_threads_batch(
+                reinterpret_cast<const uint64_t*>(aw.cur_run.data()),
+                aw.cur_run.size(),
+                /*is_mt=*/true);
+            aw.cur_run.clear();
+            if (SC_UNLIKELY_(rc == 1 || rc == 2)) {
+                m_async_abort.store(true, std::memory_order_release);
+            }
+        }
+
+        if (SC_UNLIKELY_(m_simc->m_forced_stop.load(std::memory_order_relaxed) ||
+                         m_simc->m_paused.load(std::memory_order_relaxed) ||
+                         m_simc->m_error.load(std::memory_order_relaxed) != nullptr)) {
+            m_async_abort.store(true, std::memory_order_release);
+        }
+
+        if (!aw.local_imm_evs.empty()) {
+            aw.tmp_imm.swap(aw.local_imm_evs);
+            aw.local_imm_evs.clear();
+            uint64_t sent_mask = 0ULL;
+            for (const auto& item : aw.tmp_imm) {
+                if (item.ev == nullptr) continue;
+                aw.stat_local_evs++;
+                uint64_t seen = item.ev->trigger_for_worker(
+                    my_w, this, /*clear_notify=*/false, item.notifier);
+                uint64_t remote = (seen | get_event_workers(item.ev, seen)) & ~my_bit;
+                if (remote != 0ULL) {
+                    sent_mask |= remote;
+                    while (remote != 0ULL) {
+                        const int32_t dst_w = static_cast<int32_t>(__builtin_ctzll(remote));
+                        remote &= (remote - 1ULL);
+                        aw.stat_remote_sent++;
+                        async_spsc_send(my_w, dst_w, item.ev, item.notifier);
+                    }
+                }
+            }
+            aw.tmp_imm.clear();
+            if (sent_mask != 0ULL) {
+                async_wake_workers(sent_mask);
+            }
+            if (!aw.local_runnable.empty() || !aw.local_methods.empty() ||
+                !aw.local_imm_evs.empty()) {
+                continue;
+            }
+        }
+
+        if (!aw.local_delta_evs.empty()) {
+            aw.tmp_evs.swap(aw.local_delta_evs);
+            aw.local_delta_evs.clear();
+            uint64_t sent_mask = 0ULL;
+            for (std::size_t i = aw.tmp_evs.size(); i > 0; --i) {
+                sc_event* ev = aw.tmp_evs[i - 1];
+                if (ev == nullptr) continue;
+                uint64_t seen = ev->trigger_for_worker(
+                    my_w, this, /*clear_notify=*/true, nullptr);
+                if (SC_LIKELY_(seen == (1ULL << 63))) {
+                    aw.stat_private_evs++;
+                    continue;
+                }
+                aw.stat_local_evs++;
+                uint64_t remote = (seen | get_event_workers(ev, seen)) & ~my_bit;
+                if (remote != 0ULL) {
+                    sent_mask |= remote;
+                    while (remote != 0ULL) {
+                        const int32_t dst_w = static_cast<int32_t>(__builtin_ctzll(remote));
+                        remote &= (remote - 1ULL);
+                        aw.stat_remote_sent++;
+                        async_spsc_send(my_w, dst_w, ev, nullptr);
+                    }
+                }
+            }
+            aw.tmp_evs.clear();
+            if (sent_mask != 0ULL) {
+                async_wake_workers(sent_mask);
+            }
+        }
+
+        // Rare primitive-channel update phase (e.g. rdy_vld external arb or sc_signal)
+        if (SC_UNLIKELY_(m_simc->m_prim_channel_registry->pending_updates())) {
+            spin_acquire(m_quantum_update_lock);
+            if (m_simc->m_prim_channel_registry->pending_updates()) {
+                m_async_update_count++;
+                try {
+                    m_simc->m_prim_channel_registry->perform_update();
+                } catch (...) {
+                    m_simc->set_error(sc_handle_exception());
+                    m_async_abort.store(true, std::memory_order_release);
+                }
+            }
+            spin_release(m_quantum_update_lock);
+        }
+
+        if (SC_UNLIKELY_(m_async_abort.load(std::memory_order_acquire))) {
+            aw.local_time.store(std::numeric_limits<uint64_t>::max(), std::memory_order_release);
+            m_async_active_mask.fetch_and(~my_bit, std::memory_order_seq_cst);
+            break;
+        }
+
+        if (!aw.local_runnable.empty() || !aw.local_methods.empty() ||
+            !aw.local_delta_evs.empty() || !aw.local_imm_evs.empty() ||
+            async_has_incoming(my_w, aw)) {
+            continue;
+        }
+
+        // Prune cancelled entries at top of private timed-event min-heap
+        while (!aw.local_timed_heap.empty() && aw.local_timed_heap.front().et->event() == nullptr) {
+            delete aw.local_timed_heap.front().et;
+            std::pop_heap(aw.local_timed_heap.begin(), aw.local_timed_heap.end(), std::greater<local_timed_entry>{});
+            aw.local_timed_heap.pop_back();
+        }
+
+        // Advance private local_time freely within sliding quantum window Q (ZERO global barriers!)
+        if (!aw.local_timed_heap.empty() && aw.local_timed_heap.front().time <= until_val) {
+            const uint64_t next_t = aw.local_timed_heap.front().time;
+            const uint64_t mask = m_async_active_mask.load(std::memory_order_acquire);
+            uint64_t other_gvt = std::numeric_limits<uint64_t>::max();
+            for (std::size_t j = 0; j < W; ++j) {
+                if (static_cast<int32_t>(j) == my_w) continue;
+                uint64_t lt = m_async_workers[j]->local_time.load(std::memory_order_acquire);
+                if (lt == std::numeric_limits<uint64_t>::max()) {
+                    const uint64_t j_active = (1ULL << j) | (1ULL << (32u + j));
+                    if ((mask & j_active) != 0ULL) {
+                        lt = aw.cur_time;
+                    }
+                }
+                if (lt < other_gvt) other_gvt = lt;
+            }
+            const bool within_quantum =
+                (other_gvt == std::numeric_limits<uint64_t>::max()) ||
+                (next_t <= other_gvt) ||
+                ((next_t - other_gvt) <= q_ticks);
+            if (within_quantum) {
+                quantum_fire_local_timed_up_to(my_w, aw, next_t);
+                continue;
+            }
+            // Publish next_t (not stale cur_time) so peer workers see we have no event before next_t
+            if (aw.local_time.load(std::memory_order_relaxed) != next_t) {
+                aw.local_time.store(next_t, std::memory_order_release);
+            }
+            aw.stat_quantum_waits++;
+            cpu_pause();
+            continue;
+        }
+
+        // No local delta work AND no eligible local timed events:
+        // publish UINT64_MAX so we NEVER hold back other workers' GVT!
+        aw.local_time.store(std::numeric_limits<uint64_t>::max(), std::memory_order_release);
+
+        uint64_t after = m_async_active_mask.fetch_and(~my_bit, std::memory_order_seq_cst) & ~my_bit;
+        if ((after & notif_bit) != 0ULL) {
+            m_async_active_mask.fetch_or(my_bit, std::memory_order_seq_cst);
+            aw.local_time.store(aw.cur_time, std::memory_order_release);
+            continue;
+        }
+        if (after == 0ULL) {
+            break;
+        }
+        bool woke = false;
+        while (true) {
+            uint64_t st = m_async_active_mask.load(std::memory_order_acquire);
+            if ((st & notif_bit) != 0ULL) {
+                m_async_active_mask.fetch_or(my_bit, std::memory_order_seq_cst);
+                aw.local_time.store(aw.cur_time, std::memory_order_release);
+                woke = true;
+                break;
+            }
+            if (st == 0ULL || SC_UNLIKELY_(m_async_abort.load(std::memory_order_acquire))) {
+                break;
+            }
+            aw.stat_spin_iters++;
+            cpu_pause();
+        }
+        if (!woke) {
+            break;
+        }
+    }
+}
+
+void sc_blood_bridge::simulate_quantum(const sc_time& until_t)
+{
+    ensure_async_pool();
+    const uint64_t until_val = until_t.value();
+    const std::size_t W = m_async_workers.size();
+
+    if (SC_UNLIKELY_(!m_async_assigned &&
+                     (!m_async_staged_threads.empty() || !m_async_staged_methods.empty()))) {
+        if (const char* st = std::getenv("SC_BLOOD_ASYNC_STATS"); st != nullptr && st[0] != '\0' && st[0] != '0') {
+            m_async_stats = true;
+        }
+        assign_async_workers();
+    }
+
+    // Pull staged processes & any Blood-queued runnables into pinned workers
+    if (!m_async_staged_threads.empty()) {
+        for (sc_thread_handle th : m_async_staged_threads) {
+            if (th != nullptr) {
+                int32_t wid = resolve_worker_id(static_cast<sc_process_b*>(th));
+                m_async_workers[static_cast<std::size_t>(wid)]->local_runnable.push_back(th);
+            }
+        }
+        m_async_staged_threads.clear();
+    }
+    if (!m_async_staged_methods.empty()) {
+        for (sc_method_handle mh : m_async_staged_methods) {
+            if (mh != nullptr) {
+                int32_t wid = resolve_worker_id(static_cast<sc_process_b*>(mh));
+                m_async_workers[static_cast<std::size_t>(wid)]->local_methods.push_back(mh);
+            }
+        }
+        m_async_staged_methods.clear();
+    }
+    while (sc_thread_handle th = pop_thread()) {
+        int32_t wid = resolve_worker_id(static_cast<sc_process_b*>(th));
+        th->set_next_runnable(queued_thread_sentinel());
+        m_async_workers[static_cast<std::size_t>(wid)]->local_runnable.push_back(th);
+    }
+    while (sc_method_handle mh = pop_method()) {
+        int32_t wid = resolve_worker_id(static_cast<sc_process_b*>(mh));
+        mh->set_next_runnable(queued_method_sentinel());
+        m_async_workers[static_cast<std::size_t>(wid)]->local_methods.push_back(mh);
+    }
+
+    // Drain any pre-existing Blood timed events onto W0's local timed heap
+    {
+        uint64_t t_val = 0;
+        uint64_t et_u64 = 0;
+        while (sc_blood_sched_pop_timed_top(m_handle, &t_val, &et_u64) != 0) {
+            auto* et = reinterpret_cast<sc_event_timed*>(static_cast<uintptr_t>(et_u64));
+            if (et->event() != nullptr) {
+                m_async_workers[0]->local_timed_heap.push_back(local_timed_entry{t_val, et});
+                std::push_heap(m_async_workers[0]->local_timed_heap.begin(),
+                               m_async_workers[0]->local_timed_heap.end(),
+                               std::greater<local_timed_entry>{});
+            } else {
+                delete et;
+            }
+        }
+    }
+
+    const uint64_t start_val = m_simc->m_curr_time.value();
+    for (auto* aw : m_async_workers) {
+        aw->cur_time = start_val;
+        aw->local_time.store(start_val, std::memory_order_release);
+    }
+
+    m_quantum_ticks = sc_time(static_cast<double>(m_quantum_ns), SC_NS).value();
+    m_quantum_until_val = until_val;
+    m_async_wave_count++;
+    m_simc->m_execution_phase = sc_simcontext::phase_evaluate;
+    m_async_abort.store(false, std::memory_order_relaxed);
+    m_async_active_mask.store((1ULL << static_cast<unsigned>(W)) - 1ULL, std::memory_order_release);
+    m_in_parallel_wave.store(true, std::memory_order_release);
+    g_sc_mt_wave_active.store(true, std::memory_order_release);
+    g_sc_async_mt_active.store(true, std::memory_order_release);
+    g_sc_quantum_mt_active.store(true, std::memory_order_release);
+
+    const uint64_t gen = m_async_wave_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (m_async_sleeping.load(std::memory_order_seq_cst) > 0u) {
+        {
+            std::lock_guard<std::mutex> lk(m_async_sleep_mtx);
+        }
+        m_async_sleep_cv.notify_all();
+    }
+
+    tl_blood_bridge = this;
+    tl_blood_worker_id = 0;
+    quantum_run_worker(0);
+
+    for (std::size_t i = 1; i < W; ++i) {
+        while (m_async_workers[i]->done_gen.load(std::memory_order_acquire) != gen) {
+            cpu_pause();
+        }
+    }
+
+    tl_blood_bridge = nullptr;
+    tl_blood_worker_id = -1;
+    g_sc_quantum_mt_active.store(false, std::memory_order_release);
+    g_sc_async_mt_active.store(false, std::memory_order_release);
+    g_sc_mt_wave_active.store(false, std::memory_order_release);
+    m_in_parallel_wave.store(false, std::memory_order_release);
+
+    // Advance global simulation time to the highest causal worker time & return leftover timed events
+    uint64_t max_t = start_val;
+    uint64_t tot_ts = 0;
+    m_flush_timed_times.clear();
+    m_flush_timed_ets.clear();
+    for (auto* aw : m_async_workers) {
+        if (aw->cur_time > max_t) max_t = aw->cur_time;
+        tot_ts += aw->stat_local_timesteps;
+        for (const auto& te : aw->local_timed_heap) {
+            if (te.et->event() != nullptr) {
+                m_flush_timed_times.push_back(te.time);
+                m_flush_timed_ets.push_back(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(te.et)));
+            } else {
+                delete te.et;
+            }
+        }
+        aw->local_timed_heap.clear();
+    }
+    m_async_timestep_count += tot_ts;
+    if (max_t > start_val) {
+        m_simc->m_curr_time = sc_time::from_value(max_t);
+    }
+    if (!m_flush_timed_times.empty()) {
+        (void)sc_blood_sched_add_timed_events_batch(
+            m_handle, m_flush_timed_times.data(), m_flush_timed_times.size(),
+            m_flush_timed_ets.data(), m_flush_timed_ets.size());
     }
 }
 

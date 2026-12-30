@@ -306,6 +306,8 @@ SC_API thread_local sc_curr_proc_info sc_tl_curr_proc_info;
 SC_API thread_local sc_process_b*     sc_tl_current_writer = 0;
 SC_API std::atomic<bool>              g_sc_mt_wave_active{false};
 SC_API std::atomic<bool>              g_sc_async_mt_active{false};
+SC_API std::atomic<bool>              g_sc_quantum_mt_active{false};
+SC_API thread_local uint64_t          tl_sc_worker_time_val = 0;
 static thread_local bool              sc_tl_in_blood_worker = false;
 
 // Pure POD TLS struct (zero TLS init/dtor guards under -ftls-model=initial-exec)

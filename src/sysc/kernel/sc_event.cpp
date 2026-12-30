@@ -972,6 +972,8 @@ alloc_timed_slab( int count )
     return slab;
 }
 
+static thread_local int tl_timed_free_count = 0;
+
 void*
 sc_event_timed::allocate()
 {
@@ -986,16 +988,19 @@ sc_event_timed::allocate()
             }
             sc_event_timed_u* head = free_list;
             sc_event_timed_u* tail = head;
-            for( int i = 1; i < BATCH && tail->next != 0; ++i ) {
+            int got = 1;
+            for( ; got < BATCH && tail->next != 0; ++got ) {
                 tail = tail->next;
             }
             free_list = tail->next;
             tail->next = 0;
             g_event_timed_lock.flag.clear( std::memory_order_release );
             tl_timed_free_list = head;
+            tl_timed_free_count = got;
         }
         sc_event_timed_u* q = tl_timed_free_list;
         tl_timed_free_list = q->next;
+        tl_timed_free_count--;
         return q;
     }
 
@@ -1014,10 +1019,22 @@ sc_event_timed::deallocate( void* p )
     if( p != 0 ) {
         sc_event_timed_u* q = reinterpret_cast<sc_event_timed_u*>( p );
         if( SC_UNLIKELY_( g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
-            while( g_event_timed_lock.flag.test_and_set( std::memory_order_acquire ) ) {}
-            q->next = free_list;
-            free_list = q;
-            g_event_timed_lock.flag.clear( std::memory_order_release );
+            q->next = tl_timed_free_list;
+            tl_timed_free_list = q;
+            if( SC_UNLIKELY_( ++tl_timed_free_count > 96 ) ) {
+                sc_event_timed_u* head = tl_timed_free_list;
+                sc_event_timed_u* tail = head;
+                int spill = 1;
+                for( ; spill < 32 && tail->next != 0; ++spill ) {
+                    tail = tail->next;
+                }
+                tl_timed_free_list = tail->next;
+                tl_timed_free_count -= spill;
+                while( g_event_timed_lock.flag.test_and_set( std::memory_order_acquire ) ) {}
+                tail->next = free_list;
+                free_list = head;
+                g_event_timed_lock.flag.clear( std::memory_order_release );
+            }
         } else {
             q->next = free_list;
             free_list = q;

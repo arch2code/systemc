@@ -131,6 +131,7 @@ private:
     {
         sc_event*     ev;
         sc_process_b* notifier;
+        uint64_t      sender_time = 0;
     };
 
     struct alignas(64) worker_batch
@@ -176,18 +177,26 @@ private:
         deferred_imm                      buf[SPSC_CAP];
     };
 
+    struct local_timed_entry
+    {
+        uint64_t        time;
+        sc_event_timed* et;
+        bool operator>(const local_timed_entry& o) const noexcept { return time > o.time; }
+    };
+
     struct alignas(64) async_worker
     {
-        std::vector<sc_thread_handle> local_runnable;
-        std::vector<sc_thread_handle> cur_run;
-        std::vector<sc_method_handle> local_methods;
-        std::vector<sc_method_handle> cur_methods;
-        std::vector<sc_event*>        local_delta_evs;
-        std::vector<sc_event*>        tmp_evs;
-        std::vector<deferred_imm>     local_imm_evs;
-        std::vector<deferred_imm>     tmp_imm;
-        std::vector<uint64_t>         timed_times;
-        std::vector<uint64_t>         timed_ets;
+        std::vector<sc_thread_handle>  local_runnable;
+        std::vector<sc_thread_handle>  cur_run;
+        std::vector<sc_method_handle>  local_methods;
+        std::vector<sc_method_handle>  cur_methods;
+        std::vector<sc_event*>         local_delta_evs;
+        std::vector<sc_event*>         tmp_evs;
+        std::vector<deferred_imm>      local_imm_evs;
+        std::vector<deferred_imm>      tmp_imm;
+        std::vector<uint64_t>          timed_times;
+        std::vector<uint64_t>          timed_ets;
+        std::vector<local_timed_entry> local_timed_heap;
 
         alignas(64) std::atomic_flag  inbox_lock = ATOMIC_FLAG_INIT;
         std::vector<deferred_imm>     inbox_evs;
@@ -198,6 +207,9 @@ private:
         std::vector<sc_method_handle> drain_methods;
         std::atomic<bool>             has_inbox{false};
 
+        alignas(64) std::atomic<uint64_t> local_time{0};
+        uint64_t                          cur_time = 0;
+
         alignas(64) std::atomic<uint64_t> done_gen{0};
         uint64_t stat_batches = 0;
         uint64_t stat_threads = 0;
@@ -206,6 +218,8 @@ private:
         uint64_t stat_remote_sent = 0;
         uint64_t stat_inbox_evs = 0;
         uint64_t stat_spin_iters = 0;
+        uint64_t stat_local_timesteps = 0;
+        uint64_t stat_quantum_waits = 0;
     };
 
     void ensure_worker_pool();
@@ -227,6 +241,10 @@ private:
     void crunch_async_once() noexcept;
     void crunch_async();
     void simulate_async(const sc_time& until_t);
+    void quantum_fire_local_timed_up_to(int32_t my_w, async_worker& aw, uint64_t target_t) noexcept;
+    void quantum_drain_inbox(int32_t my_w, async_worker& aw, uint64_t until_val) noexcept;
+    void quantum_run_worker(int32_t my_w) noexcept;
+    void simulate_quantum(const sc_time& until_t);
     void flush_deferred_immediates() noexcept;
     void flush_worker_batches() noexcept;
     void flush_notify_pushes() noexcept;
@@ -288,6 +306,10 @@ private:
     uint64_t                                       m_async_wave_count = 0;
     uint64_t                                       m_async_update_count = 0;
     uint64_t                                       m_async_timestep_count = 0;
+    uint64_t                                       m_quantum_ns = 2000;
+    uint64_t                                       m_quantum_ticks = 0;
+    uint64_t                                       m_quantum_until_val = 0;
+    std::atomic_flag                               m_quantum_update_lock = ATOMIC_FLAG_INIT;
     std::vector<sc_thread_handle>                  m_async_staged_threads;
     std::vector<sc_method_handle>                  m_async_staged_methods;
     std::vector<std::thread>                       m_async_threads;
