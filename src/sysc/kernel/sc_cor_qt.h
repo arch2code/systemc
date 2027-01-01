@@ -81,6 +81,18 @@ private:
 //  Coroutine package class implemented with QuickThreads.
 // ----------------------------------------------------------------------------
 
+#if defined(__SANITIZE_ADDRESS__)
+#  define SC_QT_ASAN_FIBER 1
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define SC_QT_ASAN_FIBER 1
+#  endif
+#endif
+
+#if defined(__x86_64__) && !defined(SC_QT_ASAN_FIBER)
+extern "C" void qt_switch_direct( qt_t** old_sp_p, qt_t* new_sp );
+#endif
+
 class sc_cor_pkg_qt
   : public sc_cor_pkg
 {
@@ -98,6 +110,20 @@ public:
     // yield to the next coroutine
     virtual void yield( sc_cor* next_cor );
 
+    // non-virtual fast yield when old_cor is known
+    inline void yield_direct( sc_cor* old_cor_base, sc_cor* next_cor_base )
+    {
+#if defined(__x86_64__) && !defined(SC_QT_ASAN_FIBER)
+        auto* old_cor = static_cast<sc_cor_qt*>( old_cor_base );
+        auto* new_cor = static_cast<sc_cor_qt*>( next_cor_base );
+        m_curr_cor = new_cor;
+        qt_switch_direct( &old_cor->m_sp, new_cor->m_sp );
+#else
+        (void)old_cor_base;
+        yield( next_cor_base );
+#endif
+    }
+
     // abort the current coroutine (and resume the next coroutine)
     virtual void abort( sc_cor* next_cor );
 
@@ -105,7 +131,12 @@ public:
     virtual sc_cor* get_main();
 
     // set the current coroutine (internal helper)
-    inline sc_cor_qt* set_current( sc_cor_qt* );
+    inline sc_cor_qt* set_current( sc_cor_qt* cor )
+    {
+        sc_cor_qt* old_cor = m_curr_cor;
+        m_curr_cor = cor;
+        return old_cor;
+    }
 
 private:
     sc_cor_qt  m_main_cor; // main coroutine

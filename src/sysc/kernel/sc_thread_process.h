@@ -34,6 +34,9 @@
 #include "sysc/kernel/sc_spawn_options.h"
 #include "sysc/kernel/sc_process.h"
 #include "sysc/kernel/sc_cor.h"
+#if !defined(_WIN32) && !defined(WIN32) && !defined(SC_USE_PTHREADS) && !defined(SC_USE_STD_THREADS)
+#include "sysc/kernel/sc_cor_qt.h"
+#endif
 #include "sysc/kernel/sc_event.h"
 #include "sysc/kernel/sc_except.h"
 #include "sysc/kernel/sc_reset.h"
@@ -218,10 +221,14 @@ inline void sc_thread_process::suspend_me()
 
     // do not switch, if we're about to execute next (e.g. suicide)
 
-    if( m_cor_p != cor_p )
+    if( SC_LIKELY_( m_cor_p != cor_p ) )
     {
         DEBUG_MSG( DEBUG_NAME , this, "suspending thread");
+#if !defined(_WIN32) && !defined(WIN32) && !defined(SC_USE_PTHREADS) && !defined(SC_USE_STD_THREADS)
+        static_cast<sc_cor_pkg_qt*>( simc_p->cor_pkg() )->yield_direct( m_cor_p, cor_p );
+#else
         simc_p->cor_pkg()->yield( cor_p );
+#endif
         DEBUG_MSG( DEBUG_NAME , this, "resuming thread");
     }
 

@@ -51,14 +51,6 @@ static void sanitizer_start_switch_fiber_weak( void** fake, void const* stack, s
 static void sanitizer_finish_switch_fiber_weak(void* fake, void const** old_stack, size_t* old_size)
     __attribute__((__weakref__("__sanitizer_finish_switch_fiber")));
 
-#if defined(__SANITIZE_ADDRESS__)
-#  define SC_QT_ASAN_FIBER 1
-#elif defined(__has_feature)
-#  if __has_feature(address_sanitizer)
-#    define SC_QT_ASAN_FIBER 1
-#  endif
-#endif
-
 static inline void sc_cor_qt_start_stack_switch( sc_cor_qt* old_cor, sc_cor_qt* new_cor )
 {
 #ifdef SC_QT_ASAN_FIBER
@@ -218,17 +210,6 @@ sc_cor_pkg_qt::sc_cor_pkg_qt( sc_simcontext* simc )
 }
 
 
-// set current coroutine
-
-sc_cor_qt*
-sc_cor_pkg_qt::set_current(sc_cor_qt* cor)
-{
-    sc_cor_qt* old_cor = m_curr_cor;
-    m_curr_cor = cor;
-    return old_cor;
-}
-
-
 // destructor
 
 sc_cor_pkg_qt::~sc_cor_pkg_qt()
@@ -283,8 +264,6 @@ sc_cor_qt_yieldhelp( qt_t* sp, void* old_cor_p, void* new_cor_p )
     sc_cor_qt_finish_stack_switch( old_cor, new_cor );
     return 0;
 }
-
-extern "C" void qt_switch_direct( qt_t** old_sp_p, qt_t* new_sp );
 
 void
 sc_cor_pkg_qt::yield( sc_cor* next_cor )

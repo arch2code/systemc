@@ -35,7 +35,8 @@
 #include "sysc/communication/sc_host_mutex.h"
 #include "sysc/communication/sc_host_semaphore.h"
 
-#include <algorithm> // std::find
+#include <algorithm>
+#include <atomic> // std::find
 
 namespace sc_core {
 
@@ -152,8 +153,7 @@ public:
 
     bool pending()
     {
-        sc_scoped_lock lock( m_mutex );
-	return m_push_queue.size() != 0;
+        return m_has_pending.load( std::memory_order_acquire );
     }
 
     void suspend()
@@ -168,6 +168,7 @@ public:
     {
         sc_scoped_lock lock( m_mutex );
         m_push_queue.push_back( &prim_channel_ );
+        m_has_pending.store( true, std::memory_order_release );
         m_suspend_semaphore.post();
         // return releases the mutex
     }
@@ -178,6 +179,7 @@ public:
 	{
 	    sc_scoped_lock lock( m_mutex );
 	    m_push_queue.swap( m_pop_queue );
+	    m_has_pending.store( false, std::memory_order_relaxed );
 	    // leaving the block releases the mutex
 	}
 
@@ -217,9 +219,10 @@ public:
         // return releases the mutex
     }
 
-    async_update_list() : m_has_suspending_channels() {}
+    async_update_list() : m_has_pending(false), m_has_suspending_channels() {}
 
 private:
+    std::atomic<bool>               m_has_pending;
     sc_host_mutex                   m_mutex;
     sc_host_semaphore               m_suspend_semaphore;
     std::vector< sc_prim_channel* > m_push_queue;
