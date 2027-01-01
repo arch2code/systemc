@@ -32,7 +32,7 @@
 #include <cstring>
 
 #include "sysc/kernel/sc_event.h"
-#include "sysc/kernel/sc_blood_bridge.h"
+#include "sysc/kernel/sc_mt_scheduler.h"
 #include "sysc/kernel/sc_kernel_ids.h"
 #include "sysc/kernel/sc_stage_callback_registry.h"
 #include "sysc/kernel/sc_process.h"
@@ -128,9 +128,9 @@ sc_event::notify()
         return;
     }
     cancel();
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
+#ifdef SC_ENABLE_MT_SCHED
     if( SC_UNLIKELY_( g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
-        if( sc_blood_bridge* b = m_simc->blood_bridge() ) {
+        if( sc_mt_scheduler* b = m_simc->mt_sched() ) {
             b->defer_immediate_notify( this, sc_tl_curr_proc_info.process_handle );
             return;
         }
@@ -168,9 +168,9 @@ sc_event::notify( const sc_time& t )
                 m_timed->m_event = 0;
                 m_timed = 0;
             }
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
-            if( SC_LIKELY_( tl_blood_fast_delta_simc == m_simc ) ) {
-                tl_blood_fast_delta_vec->push_back( this );
+#ifdef SC_ENABLE_MT_SCHED
+            if( SC_LIKELY_( tl_sched_fast_delta_simc == m_simc ) ) {
+                tl_sched_fast_delta_vec->push_back( this );
                 m_delta_event_index = -2;
                 m_notify_type = DELTA;
                 return;
@@ -193,6 +193,11 @@ sc_event::notify( const sc_time& t )
             m_timed = 0;
         }
         sc_event_timed* et = new sc_event_timed( this, m_simc->time_stamp() + t );
+#ifdef SC_ENABLE_MT_SCHED
+        if( SC_LIKELY_( m_simc->mt_sched() != nullptr ) ) {
+            m_simc->mt_sched()->add_timed_event( et );
+        } else
+#endif
         m_simc->add_timed_event( et );
         m_timed = et;
         m_notify_type = TIMED;
@@ -431,9 +436,9 @@ sc_event::sc_event( kernel_tag, const char* name )
 sc_event::~sc_event()
 {
     cancel();
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
+#ifdef SC_ENABLE_MT_SCHED
     if( SC_UNLIKELY_( g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
-        if( sc_blood_bridge* b = m_simc->blood_bridge() ) {
+        if( sc_mt_scheduler* b = m_simc->mt_sched() ) {
             b->cancel_deferred_immediate( this );
             if( g_sc_async_mt_active.load( std::memory_order_relaxed ) ) {
                 b->async_clear_event_route( this );
@@ -502,15 +507,15 @@ sc_event::trigger_waiters()
         int i = size - 1;
         do {
             sc_method_handle method_h = l_methods_static[i];
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
+#ifdef SC_ENABLE_MT_SCHED
             if ( SC_LIKELY_( method_h->m_state == sc_process_b::ps_normal &&
                              method_h->m_trigger_type == sc_process_b::STATIC &&
                              !method_h->is_runnable() &&
                              sc_tl_curr_proc_info.process_handle != static_cast<sc_process_b*>( method_h ) &&
-                             tl_blood_fast_notify_simc == m_simc ) ) {
+                             tl_sched_fast_notify_simc == m_simc ) ) {
                 method_h->set_next_runnable(
                     reinterpret_cast<sc_method_handle>( static_cast<uintptr_t>( 1 ) ) );
-                tl_blood_fast_notify_methods->push_back(
+                tl_sched_fast_notify_methods->push_back(
                     static_cast<uint64_t>( reinterpret_cast<uintptr_t>( method_h ) ) );
             } else
 #endif
@@ -568,11 +573,11 @@ sc_event::trigger_waiters()
                 thread_h->m_timed_out = false;
                 thread_h->m_event_p = 0;
                 thread_h->m_trigger_type = sc_process_b::STATIC;
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
-                if ( SC_LIKELY_( tl_blood_fast_notify_simc == m_simc ) ) {
+#ifdef SC_ENABLE_MT_SCHED
+                if ( SC_LIKELY_( tl_sched_fast_notify_simc == m_simc ) ) {
                     thread_h->set_next_runnable(
                         reinterpret_cast<sc_thread_handle>( static_cast<uintptr_t>( 1 ) ) );
-                    tl_blood_fast_notify_threads->push_back(
+                    tl_sched_fast_notify_threads->push_back(
                         static_cast<uint64_t>( reinterpret_cast<uintptr_t>( thread_h ) ) );
                 } else
 #endif
@@ -595,11 +600,11 @@ sc_event::trigger_waiters()
                     thread_h->m_timed_out = false;
                     thread_h->m_event_p = 0;
                     thread_h->m_trigger_type = sc_process_b::STATIC;
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
-                    if ( SC_LIKELY_( tl_blood_fast_notify_simc == m_simc ) ) {
+#ifdef SC_ENABLE_MT_SCHED
+                    if ( SC_LIKELY_( tl_sched_fast_notify_simc == m_simc ) ) {
                         thread_h->set_next_runnable(
                             reinterpret_cast<sc_thread_handle>( static_cast<uintptr_t>( 1 ) ) );
-                        tl_blood_fast_notify_threads->push_back(
+                        tl_sched_fast_notify_threads->push_back(
                             static_cast<uint64_t>( reinterpret_cast<uintptr_t>( thread_h ) ) );
                     } else
 #endif
@@ -625,10 +630,10 @@ sc_event::trigger_waiters()
 }
 
 uint64_t
-sc_event::trigger_for_worker( int32_t my_w, sc_blood_bridge* b,
+sc_event::trigger_for_worker( int32_t my_w, sc_mt_scheduler* b,
                               bool clear_notify, sc_process_b* skip_notifier )
 {
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
+#ifdef SC_ENABLE_MT_SCHED
     // Ultra-fast zero-lock path for private wait(SC_ZERO_TIME) timeout events:
     // m_timeout_event_p is 100% private to a single thread pinned to my_w.
     if ( clear_notify &&
@@ -805,9 +810,9 @@ sc_event::add_static_mt( sc_method_handle method_h ) const
 {
     event_stripe_lock lk( this );
     m_methods_static.push_back( method_h );
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
+#ifdef SC_ENABLE_MT_SCHED
     if ( SC_UNLIKELY_( g_sc_async_mt_active.load( std::memory_order_relaxed ) ) ) {
-        if ( sc_blood_bridge* b = m_simc->blood_bridge() ) {
+        if ( sc_mt_scheduler* b = m_simc->mt_sched() ) {
             b->async_record_event_waiter( const_cast<sc_event*>( this ),
                                           static_cast<sc_process_b*>( method_h ) );
         }
@@ -820,9 +825,9 @@ sc_event::add_static_mt( sc_thread_handle thread_h ) const
 {
     event_stripe_lock lk( this );
     m_threads_static.push_back( thread_h );
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
+#ifdef SC_ENABLE_MT_SCHED
     if ( SC_UNLIKELY_( g_sc_async_mt_active.load( std::memory_order_relaxed ) ) ) {
-        if ( sc_blood_bridge* b = m_simc->blood_bridge() ) {
+        if ( sc_mt_scheduler* b = m_simc->mt_sched() ) {
             b->async_record_event_waiter( const_cast<sc_event*>( this ),
                                           static_cast<sc_process_b*>( thread_h ) );
         }
@@ -835,9 +840,9 @@ sc_event::add_dynamic_mt( sc_method_handle method_h ) const
 {
     event_stripe_lock lk( this );
     m_methods_dynamic.push_back( method_h );
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
+#ifdef SC_ENABLE_MT_SCHED
     if ( SC_UNLIKELY_( g_sc_async_mt_active.load( std::memory_order_relaxed ) ) ) {
-        if ( sc_blood_bridge* b = m_simc->blood_bridge() ) {
+        if ( sc_mt_scheduler* b = m_simc->mt_sched() ) {
             b->async_record_event_waiter( const_cast<sc_event*>( this ),
                                           static_cast<sc_process_b*>( method_h ) );
         }
@@ -850,9 +855,9 @@ sc_event::add_dynamic_mt( sc_thread_handle thread_h ) const
 {
     event_stripe_lock lk( this );
     m_threads_dynamic.push_back( thread_h );
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
+#ifdef SC_ENABLE_MT_SCHED
     if ( SC_UNLIKELY_( g_sc_async_mt_active.load( std::memory_order_relaxed ) ) ) {
-        if ( sc_blood_bridge* b = m_simc->blood_bridge() ) {
+        if ( sc_mt_scheduler* b = m_simc->mt_sched() ) {
             b->async_record_event_waiter( const_cast<sc_event*>( this ),
                                           static_cast<sc_process_b*>( thread_h ) );
         }

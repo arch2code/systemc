@@ -52,7 +52,7 @@ public:
 
     friend class sc_simcontext;
     friend class sc_object;
-    friend class sc_blood_bridge;
+    friend class sc_mt_scheduler;
     friend SC_API void sc_register_stage_callback(sc_stage_callback_if & cb,
                                                   sc_stage_callback_if::stage_cb_mask mask);
     friend SC_API void sc_unregister_stage_callback(sc_stage_callback_if & cb,

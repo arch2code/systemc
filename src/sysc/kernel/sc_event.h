@@ -258,7 +258,7 @@ class SC_API sc_event
     friend class sc_event_list;
     friend class sc_event_timed;
     friend class sc_simcontext;
-    friend class sc_blood_bridge;
+    friend class sc_mt_scheduler;
     friend class sc_object_host;
     friend class sc_process_b;
     friend class sc_process_handle;
@@ -334,7 +334,7 @@ private:
     void trigger();
     void trigger_deferred_imm();
     void trigger_waiters();
-    uint64_t trigger_for_worker( int32_t my_w, sc_blood_bridge* b,
+    uint64_t trigger_for_worker( int32_t my_w, sc_mt_scheduler* b,
                                  bool clear_notify, sc_process_b* skip_notifier );
 
 private:
@@ -375,7 +375,7 @@ class SC_API sc_event_timed
 {
     friend class sc_event;
     friend class sc_simcontext;
-    friend class sc_blood_bridge;
+    friend class sc_mt_scheduler;
 
     friend SC_API int sc_notify_time_compare( const void*, const void* );
 

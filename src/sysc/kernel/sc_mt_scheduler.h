@@ -1,14 +1,16 @@
 /*****************************************************************************
-  sc_blood_bridge.h -- Internal C++ bridge to the Blood scheduler backend.
+  sc_mt_scheduler.h -- Internal pure-C++ high-performance 1T and multithreaded
+                       scheduler for SystemC 3.0.3.
                        DO NOT EXPORT THIS INCLUDE FILE.
  *****************************************************************************/
 
-#ifndef SC_BLOOD_BRIDGE_H
-#define SC_BLOOD_BRIDGE_H
+#ifndef SC_MT_SCHEDULER_H
+#define SC_MT_SCHEDULER_H
 
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -37,39 +39,33 @@ typedef sc_thread_process* sc_thread_handle;
 #  define SC_FAST_TLS thread_local
 #endif
 
-// Internal 1T fast-path POD TLS pointers shared between sc_blood_bridge.cpp and sc_event.cpp
+// Internal 1T fast-path POD TLS pointers shared between sc_mt_scheduler.cpp and sc_event.cpp
 // (initial-exec __thread: 1-cycle %fs: load, zero _ZTH init guard, zero cross-TU calls).
-extern SC_FAST_TLS sc_simcontext*          tl_blood_fast_delta_simc;
-extern SC_FAST_TLS std::vector<sc_event*>* tl_blood_fast_delta_vec;
-extern SC_FAST_TLS sc_simcontext*          tl_blood_fast_notify_simc;
-extern SC_FAST_TLS std::vector<uint64_t>*  tl_blood_fast_notify_threads;
-extern SC_FAST_TLS std::vector<uint64_t>*  tl_blood_fast_notify_methods;
+extern SC_FAST_TLS sc_simcontext*          tl_sched_fast_delta_simc;
+extern SC_FAST_TLS std::vector<sc_event*>* tl_sched_fast_delta_vec;
+extern SC_FAST_TLS sc_simcontext*          tl_sched_fast_notify_simc;
+extern SC_FAST_TLS std::vector<uint64_t>*  tl_sched_fast_notify_threads;
+extern SC_FAST_TLS std::vector<uint64_t>*  tl_sched_fast_notify_methods;
 
-class sc_blood_bridge
+class sc_mt_scheduler
 {
 public:
-    explicit sc_blood_bridge(sc_simcontext* simc);
-    ~sc_blood_bridge();
+    explicit sc_mt_scheduler(sc_simcontext* simc);
+    ~sc_mt_scheduler();
 
-    bool     is_active() const { return m_handle != 0; }
-    uint64_t handle() const { return m_handle; }
-    uint32_t abi_version() const;
     uint32_t mode() const { return m_mode; }
     uint32_t num_threads() const { return m_num_threads; }
 
-    // Registration & block-island mapping
-    uint64_t register_island(uint64_t tag);
-    uint64_t register_process(uint64_t island_id, uint32_t kind, uint64_t cpp_handle);
-    uint64_t register_event(uint64_t cpp_handle);
+    // Block-island & pinned-worker mapping
     uint64_t resolve_island_id(sc_process_b* proc);
     int32_t  resolve_worker_id(sc_process_b* proc) noexcept;
 
-    // Async-delta (timestep-synchronized pinned-worker) helpers
+    // Async/quantum pinned-worker helpers
     void async_record_event_waiter(sc_event* e, sc_process_b* proc) noexcept;
     void async_clear_event_route(sc_event* e) noexcept;
     void async_push_local_thread(int32_t w, sc_thread_handle t) noexcept;
 
-    // Runnable queues (Blood-owned)
+    // Runnable queues
     void             clear_runnables();
     bool             runnable_is_empty() const;
     void             push_method(sc_method_handle method_h, bool front);
@@ -82,23 +78,23 @@ public:
     void             remove_thread(sc_thread_handle thread_h);
     sc_thread_handle pop_thread();
 
-    // Delta event queue (Blood-owned)
+    // Delta event queue
     int  add_delta_event(sc_event* e);
     void remove_delta_event(sc_event* e);
     bool delta_events_pending() const;
     void drain_delta_events();
 
-    // Timed event min-heap (Blood-owned)
+    // Timed event min-heap
     void add_timed_event(sc_event_timed* et);
     bool next_time(sc_time& result) const;
     bool trigger_timed_events_at(const sc_time& t);
 
-    // Core delta-cycle & full simulation loops (Blood-orchestrated)
+    // Core delta-cycle & full simulation loops
     void crunch(bool once);
     void simulate(const sc_time& until_t);
     void report_async_stats() const noexcept;
     bool try_chain_next_delta_in_cor(std::vector<uint64_t>& out_threads, int32_t& exit_rc) noexcept;
-    void sync_suspended(bool suspended) noexcept { m_ex[17] = suspended ? 1u : 0u; }
+    void sync_suspended(bool suspended) noexcept { m_suspended = suspended; }
 
     // Wave bracketing (is_mt=false for 1T bulk batching, is_mt=true for MT parallel wave)
     void begin_wave(bool is_mt) noexcept;
@@ -109,23 +105,21 @@ public:
     void finish_update_phase(bool force_flush) noexcept;
     bool has_local_delta_events() const noexcept;
 
-    // Internal trampoline helpers (invoked by extern "C" callbacks)
-    static int32_t cb_clear_proc(uint64_t proc_ptr) noexcept;
-    static int32_t cb_run_method(uint64_t simc_u64, uint64_t method_u64) noexcept;
-    static int32_t cb_run_thread_batch_1t(uint64_t simc_u64, const uint64_t* procs, std::size_t len) noexcept;
-    static int32_t cb_run_thread_batch_raw_mt(uint64_t simc_u64, uint64_t procs_ptr, uint64_t procs_len) noexcept;
-    static int32_t cb_step_1t(uint64_t simc_u64, uint64_t procs_ptr, uint64_t procs_len, uint32_t can_fuse) noexcept;
-    static int32_t cb_trigger_timed_one(uint64_t simc_u64, uint64_t target_t, uint64_t et_u64) noexcept;
-    static int32_t cb_trigger_timed(uint64_t simc_u64, uint64_t target_t, const uint64_t* ets, std::size_t len) noexcept;
-    static int32_t cb_async_suspend(uint64_t simc_u64) noexcept;
-    static int32_t cb_run_update(uint64_t simc_u64, uint32_t empty_eval) noexcept;
-    static int32_t cb_trigger_events_batch(uint64_t simc_u64, const uint64_t* evs, std::size_t len, uint32_t inc_delta) noexcept;
-    static int32_t cb_delta_hook(uint64_t simc_u64, uint32_t kind, uint64_t arg) noexcept;
-    static uint64_t cb_slice_addr(const uint64_t* ptr, std::size_t len) noexcept;
-
 private:
-    sc_blood_bridge(const sc_blood_bridge&) = delete;
-    sc_blood_bridge& operator=(const sc_blood_bridge&) = delete;
+    sc_mt_scheduler(const sc_mt_scheduler&) = delete;
+    sc_mt_scheduler& operator=(const sc_mt_scheduler&) = delete;
+
+    struct queued_thread
+    {
+        uint64_t proc_ptr;
+        uint64_t island_id;
+    };
+
+    struct timed_entry
+    {
+        uint64_t        time;
+        sc_event_timed* et;
+    };
 
     struct deferred_imm
     {
@@ -138,9 +132,14 @@ private:
     {
         std::vector<sc_event*>    delta_evs;
         std::vector<deferred_imm> imm_evs;
-        std::vector<uint64_t>     timed_times;
-        std::vector<uint64_t>     timed_ets;
+        std::vector<timed_entry>  timed_entries;
         bool                      had_cancel = false;
+    };
+
+    struct alignas(64) mt_worker_slot
+    {
+        std::atomic<uint64_t> done_gen{0};
+        std::atomic<int32_t>  status{0};
     };
 
     struct island_cache_slot
@@ -177,26 +176,18 @@ private:
         deferred_imm                      buf[SPSC_CAP];
     };
 
-    struct local_timed_entry
-    {
-        uint64_t        time;
-        sc_event_timed* et;
-        bool operator>(const local_timed_entry& o) const noexcept { return time > o.time; }
-    };
-
     struct alignas(64) async_worker
     {
-        std::vector<sc_thread_handle>  local_runnable;
-        std::vector<sc_thread_handle>  cur_run;
-        std::vector<sc_method_handle>  local_methods;
-        std::vector<sc_method_handle>  cur_methods;
-        std::vector<sc_event*>         local_delta_evs;
-        std::vector<sc_event*>         tmp_evs;
-        std::vector<deferred_imm>      local_imm_evs;
-        std::vector<deferred_imm>      tmp_imm;
-        std::vector<uint64_t>          timed_times;
-        std::vector<uint64_t>          timed_ets;
-        std::vector<local_timed_entry> local_timed_heap;
+        std::vector<sc_thread_handle> local_runnable;
+        std::vector<sc_thread_handle> cur_run;
+        std::vector<sc_method_handle> local_methods;
+        std::vector<sc_method_handle> cur_methods;
+        std::vector<sc_event*>        local_delta_evs;
+        std::vector<sc_event*>        tmp_evs;
+        std::vector<deferred_imm>     local_imm_evs;
+        std::vector<deferred_imm>     tmp_imm;
+        std::vector<timed_entry>      timed_entries;
+        std::vector<timed_entry>      local_timed_heap;
 
         alignas(64) std::atomic_flag  inbox_lock = ATOMIC_FLAG_INIT;
         std::vector<deferred_imm>     inbox_evs;
@@ -222,8 +213,32 @@ private:
         uint64_t stat_quantum_waits = 0;
     };
 
+    // Internal inline heap helpers (hole-sifting binary min-heap, 1 write/level)
+    static void heap_push(std::vector<timed_entry>& heap, timed_entry entry) noexcept;
+    static timed_entry heap_pop(std::vector<timed_entry>& heap) noexcept;
+
+    // Internal runnable queue helpers (caller holds lock if m_in_parallel_wave)
+    void toggle_methods_locked() noexcept;
+    void flush_fast_threads_locked() noexcept;
+    void toggle_threads_locked() noexcept;
+    bool core_runnable_empty_locked() const noexcept;
+
+    // Internal 1T crunch & simulate helpers
+    int32_t step_1t(const uint64_t* cur_procs, std::size_t cur_len, bool can_fuse) noexcept;
+    int32_t trigger_events_batch_internal(const std::vector<sc_event*>& evs, bool inc_delta) noexcept;
+    int32_t crunch_1t(bool once, int start_empty_eval) noexcept;
+    void    simulate_1t(const sc_time& until_t);
+
+    // Internal work-stealing MT wave helpers (block/parallel modes)
     void ensure_worker_pool();
     void shutdown_worker_pool();
+    void pack_threads_into_islands(std::size_t& out_total, std::size_t& out_num_islands) noexcept;
+    std::pair<int32_t, bool> run_work_stealing_wave(
+        uint64_t n_isl, const uint64_t* procs, const uint64_t* ranges) noexcept;
+    int32_t crunch_mt(bool once) noexcept;
+    void    simulate_mt(const sc_time& until_t);
+
+    // Internal async & quantum pinned-worker MT helpers
     void ensure_async_pool();
     void shutdown_async_pool();
     void assign_async_workers();
@@ -236,7 +251,7 @@ private:
     void async_push_remote_method(int32_t target_w, sc_method_handle m) noexcept;
     void async_drain_inbox(int32_t my_w, async_worker& aw) noexcept;
     void async_run_worker_timestep(int32_t my_w) noexcept;
-    void async_flush_timed_to_blood() noexcept;
+    void async_flush_timed_to_heap() noexcept;
     bool crunch_async_inner() noexcept;
     void crunch_async_once() noexcept;
     void crunch_async();
@@ -245,47 +260,51 @@ private:
     void quantum_drain_inbox(int32_t my_w, async_worker& aw, uint64_t until_val) noexcept;
     void quantum_run_worker(int32_t my_w) noexcept;
     void simulate_quantum(const sc_time& until_t);
+
     void flush_deferred_immediates() noexcept;
     void flush_worker_batches() noexcept;
     void flush_notify_pushes() noexcept;
 
     sc_simcontext*           m_simc;
-    uint64_t                 m_handle;
-    uint64_t                 m_pool_client;
-    std::vector<std::thread> m_worker_threads;
     uint32_t                 m_mode;
     uint32_t                 m_num_threads;
+    bool                     m_suspended;
 
+    // Core scheduler queues (pure C++ — zero FFI, zero box locks)
+    std::deque<uint64_t>          m_methods_pop;
+    std::deque<uint64_t>          m_methods_push;
+    std::deque<queued_thread>     m_threads_pop;
+    std::deque<queued_thread>     m_threads_push;
+    std::vector<uint64_t>         m_threads_push_fast;
+    std::vector<sc_event*>        m_delta_events;
+    std::vector<sc_event*>        m_delta_events_scratch;
+    mutable std::vector<timed_entry> m_timed_heap;
+
+    // Stats
+    uint64_t m_stat_delta_cycles   = 0;
+    uint64_t m_stat_thread_wakeups = 0;
+    uint64_t m_stat_method_wakeups = 0;
+
+    // Per-worker batching state
     std::atomic<bool>         m_in_parallel_wave;
     std::vector<worker_batch> m_worker_batches;
 
-    // Reusable coordinator scratch buffers for bulk post-wave Blood flushes
-    std::vector<sc_event*>   m_flush_delta_ptrs;
-    std::vector<uint64_t>    m_flush_delta_u64;
-    std::vector<int32_t>     m_flush_delta_idx;
-    std::vector<uint64_t>    m_flush_timed_times;
-    std::vector<uint64_t>    m_flush_timed_ets;
-
     // Bulk notify-phase push batching (coordinator-only, zero locks)
     bool                     m_batching_notify_pushes;
-    bool                     m_saw_blood_push;
-    bool                     m_in_simulate_1t;
+    bool                     m_saw_slow_push;
     std::vector<uint64_t>    m_notify_thread_ptrs;
     std::vector<uint64_t>    m_notify_thread_islands;
     std::vector<uint64_t>    m_notify_method_ptrs;
 
-    // Zero-copy swap transfer buffers + shared 18-word exchange block with Blood
-    std::vector<uint64_t>    m_xfer_timed_times;
-    std::vector<uint64_t>    m_xfer_timed_ets;
-    std::vector<uint64_t>    m_xfer_threads;
-    std::vector<uint64_t>    m_xfer_methods;
-    bool                     m_has_step_methods = false;
-    bool                     m_in_step_1t_eval = false;
-    std::vector<uint64_t>    m_step_cur_methods;
-    std::vector<uint64_t>    m_step_imm_methods;
-    std::vector<uint64_t>    m_step_imm_threads;
-    sc_event_timed*          m_pending_timestep_et;
-    alignas(64) uint64_t     m_ex[18];
+    // 1T fused step scratch buffers
+    std::vector<uint64_t>        m_eval_threads_scratch;
+    std::vector<uint64_t>        m_xfer_threads;
+    std::vector<uint64_t>        m_step_cur_methods;
+    std::vector<uint64_t>        m_step_imm_methods;
+    std::vector<uint64_t>        m_step_imm_threads;
+    std::vector<sc_event_timed*> m_timed_ets_scratch;
+    bool                         m_in_step_1t_eval = false;
+    sc_event_timed*              m_pending_timestep_et;
 
     std::atomic<bool>              m_has_cross_cancels;
     std::atomic<bool>              m_has_destroyed_imm;
@@ -298,7 +317,28 @@ private:
     std::unordered_map<sc_process_b*, uint64_t>    m_proc_to_island;
     island_cache_slot                              m_island_cache[ISLAND_CACHE_SIZE];
 
-    // Async-delta pinned worker pool state
+    // Work-stealing MT wave pool state (block / parallel modes)
+    bool                          m_mt_pool_ready = false;
+    uint64_t                      m_mt_cur_gen = 0;
+    std::vector<std::thread>      m_worker_threads;
+    std::unique_ptr<mt_worker_slot[]> m_mt_slots;
+    alignas(64) std::atomic<uint64_t> m_mt_wave_gen{0};
+    alignas(64) std::atomic<uint64_t> m_mt_next_island{0};
+    std::atomic<uint64_t>             m_mt_num_islands{0};
+    std::atomic<const uint64_t*>      m_mt_procs_ptr{nullptr};
+    std::atomic<const uint64_t*>      m_mt_ranges_ptr{nullptr};
+    std::atomic<uint32_t>             m_mt_sleeping{0};
+    std::atomic<bool>                 m_mt_shutdown{false};
+    std::mutex                        m_mt_sleep_mtx;
+    std::condition_variable           m_mt_sleep_cv;
+    std::vector<uint64_t>             m_island_procs;
+    std::vector<uint64_t>             m_island_ranges;
+    std::vector<uint32_t>             m_island_counts;
+    std::vector<uint32_t>             m_island_offsets;
+    std::vector<uint64_t>             m_active_islands;
+    std::vector<queued_thread>        m_wave_threads_tmp;
+
+    // Async-delta & quantum pinned-worker pool state
     uint32_t                                       m_partition_mode = 0; // 0=subsys, 1=chunk, 2=stripe
     bool                                           m_async_pool_ready = false;
     bool                                           m_async_assigned = false;
@@ -330,4 +370,4 @@ private:
 
 } // namespace sc_core
 
-#endif // SC_BLOOD_BRIDGE_H
+#endif // SC_MT_SCHEDULER_H

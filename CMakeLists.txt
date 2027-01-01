@@ -285,36 +285,13 @@ option (ENABLE_STD_THREADS
         "Use standard library threads for SystemC processes instead of QuickThreads on Unix or Fiber on Windows."
         OFF)
 
-option (ENABLE_BLOOD_SCHEDULER
-        "Build with the Blood multithreaded scheduler backend."
-        OFF)
+option (SC_ENABLE_MT_SCHED
+        "Enable the pure-C++ high-performance 1T and multithreaded scheduler."
+        ON)
 
 option (ENABLE_BENCHMARKS
         "Build scheduler benchmarks."
         OFF)
-
-set (BLOOD_REQUIRED_VERSION "0.0.26" CACHE STRING "Required Blood compiler version for ENABLE_BLOOD_SCHEDULER.")
-option (BLOOD_SKIP_VERSION_CHECK "Skip strict Blood compiler version check." OFF)
-
-if (ENABLE_BLOOD_SCHEDULER)
-  find_program (BLOOD_EXECUTABLE
-                NAMES blood
-                HINTS "$ENV{BLOOD_HOME}/bin" "$ENV{HOME}/.blood/bin" "$ENV{HOME}/.local/bin")
-  if (NOT BLOOD_EXECUTABLE)
-    message (FATAL_ERROR "ENABLE_BLOOD_SCHEDULER=ON requires the Blood compiler ('blood' not found in PATH or ~/.blood/bin).")
-  endif()
-  execute_process (COMMAND "${BLOOD_EXECUTABLE}" --version
-                   OUTPUT_VARIABLE BLOOD_VERSION_OUTPUT
-                   ERROR_VARIABLE BLOOD_VERSION_ERROR
-                   RESULT_VARIABLE BLOOD_VERSION_RESULT
-                   OUTPUT_STRIP_TRAILING_WHITESPACE)
-  if (NOT BLOOD_VERSION_RESULT EQUAL 0)
-    message (FATAL_ERROR "Failed to run '${BLOOD_EXECUTABLE} --version': ${BLOOD_VERSION_ERROR}")
-  endif()
-  if (NOT BLOOD_SKIP_VERSION_CHECK AND NOT BLOOD_VERSION_OUTPUT MATCHES "^blood ${BLOOD_REQUIRED_VERSION}(\\ |$)")
-    message (FATAL_ERROR "Blood compiler version mismatch: found '${BLOOD_VERSION_OUTPUT}', required '${BLOOD_REQUIRED_VERSION}'. Pass -DBLOOD_SKIP_VERSION_CHECK=ON to override.")
-  endif()
-endif (ENABLE_BLOOD_SCHEDULER)
 
 option (INSTALL_TO_LIB_BUILD_TYPE_DIR
         "Install the libraries to lib-${CMAKE_BUILD_TYPE} to enable parallel installation of the different build variants. (default: OFF)"
@@ -658,10 +635,7 @@ message (STATUS "DISABLE_VCD_SCOPES = ${DISABLE_VCD_SCOPES}")
 message (STATUS "ENABLE_ASSERTIONS = ${ENABLE_ASSERTIONS}")
 message (STATUS "ENABLE_PTHREADS = ${ENABLE_PTHREADS}")
 message (STATUS "ENABLE_STD_THREADS = ${ENABLE_STD_THREADS}")
-message (STATUS "ENABLE_BLOOD_SCHEDULER = ${ENABLE_BLOOD_SCHEDULER}")
-if (ENABLE_BLOOD_SCHEDULER)
-  message (STATUS "BLOOD_EXECUTABLE = ${BLOOD_EXECUTABLE} (${BLOOD_VERSION_OUTPUT})")
-endif()
+message (STATUS "SC_ENABLE_MT_SCHED = ${SC_ENABLE_MT_SCHED}")
 message (STATUS "ENABLE_BENCHMARKS = ${ENABLE_BENCHMARKS}")
 if (OVERRIDE_DEFAULT_STACK_SIZE GREATER 0)
   message (STATUS "OVERRIDE_DEFAULT_STACK_SIZE = ${OVERRIDE_DEFAULT_STACK_SIZE}")

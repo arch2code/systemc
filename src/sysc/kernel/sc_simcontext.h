@@ -78,7 +78,7 @@ class sc_cthread_process;
 class sc_thread_process;
 class sc_reset_finder;
 class sc_stub_registry;
-class sc_blood_bridge;
+class sc_mt_scheduler;
 class sc_sched_profiler;
 
 extern sc_simcontext* sc_get_curr_simcontext();
@@ -99,12 +99,12 @@ typedef const sc_curr_proc_info* sc_curr_proc_handle;
 extern SC_API thread_local sc_curr_proc_info sc_tl_curr_proc_info;
 extern SC_API thread_local sc_process_b*     sc_tl_current_writer;
 
-// True only while a Blood multithreaded worker wave is actively executing.
+// True only while a multithreaded worker wave is actively executing.
 // Allows 1T runs and coordinator-only phases to skip atomic spinlocks & CAS loops.
 extern SC_API std::atomic<bool>              g_sc_mt_wave_active;
-// True only while a Blood timestep-synchronized async-delta MT worker phase is executing.
+// True only while a timestep-synchronized async-delta MT worker phase is executing.
 extern SC_API std::atomic<bool>              g_sc_async_mt_active;
-// True only while a Blood quantum-decoupled subsystem MT simulation is executing.
+// True only while a quantum-decoupled subsystem MT simulation is executing.
 extern SC_API std::atomic<bool>              g_sc_quantum_mt_active;
 extern SC_API thread_local uint64_t          tl_sc_worker_time_val;
 
@@ -206,7 +206,7 @@ class SC_API sc_simcontext
     friend class sc_prim_channel;
     friend class sc_cthread_process;
     friend class sc_thread_process;
-    friend class sc_blood_bridge;
+    friend class sc_mt_scheduler;
     friend SC_API sc_dt::uint64 sc_delta_count();
     friend SC_API const std::vector<sc_event*>& sc_get_top_level_events(
         const sc_simcontext* simc_p);
@@ -400,23 +400,23 @@ private:
     void mark_to_collect_process( sc_process_b* zombie_p );
     void do_collect_processes();
 
-    int32_t blood_run_method( sc_method_handle method_h ) noexcept;
-    int32_t blood_run_thread( sc_thread_handle thread_h ) noexcept;
-    int32_t blood_run_thread_worker( sc_thread_handle thread_h ) noexcept;
-    int32_t blood_run_threads_batch( const uint64_t* procs, std::size_t len, bool is_mt ) noexcept;
-    int32_t blood_run_threads_batch_1t_chained( const uint64_t* procs, std::size_t len,
+    int32_t sched_run_method( sc_method_handle method_h ) noexcept;
+    int32_t sched_run_thread( sc_thread_handle thread_h ) noexcept;
+    int32_t sched_run_thread_worker( sc_thread_handle thread_h ) noexcept;
+    int32_t sched_run_threads_batch( const uint64_t* procs, std::size_t len, bool is_mt ) noexcept;
+    int32_t sched_run_threads_batch_1t_chained( const uint64_t* procs, std::size_t len,
                                                 bool can_chain,
                                                 uint64_t& deltas_done,
                                                 uint64_t& wakeups_done,
                                                 int32_t& chained_exit_rc ) noexcept;
-    bool    blood_run_update_phase( bool empty_eval_phase ) noexcept;
-    int32_t blood_delta_hook( uint32_t kind, uint64_t arg ) noexcept;
+    bool    sched_run_update_phase( bool empty_eval_phase ) noexcept;
+    int32_t sched_delta_hook( uint32_t kind, uint64_t arg ) noexcept;
 
-    static bool blood_cor_batch_push_priority( sc_thread_handle thread_h ) noexcept;
-    static bool blood_cor_batch_push_next_wave( sc_thread_handle thread_h ) noexcept;
-    static void blood_cor_batch_mark_methods() noexcept;
-    static void blood_cor_batch_remove( sc_thread_handle thread_h ) noexcept;
-    static bool blood_cor_batch_has_pending() noexcept;
+    static bool sched_cor_batch_push_priority( sc_thread_handle thread_h ) noexcept;
+    static bool sched_cor_batch_push_next_wave( sc_thread_handle thread_h ) noexcept;
+    static void sched_cor_batch_mark_methods() noexcept;
+    static void sched_cor_batch_remove( sc_thread_handle thread_h ) noexcept;
+    static bool sched_cor_batch_has_pending() noexcept;
 
     sc_method_handle remove_process( sc_method_handle );
     sc_thread_handle remove_process( sc_thread_handle );
@@ -491,9 +491,9 @@ private:
 
     sc_simcontext_ext* ext() const
         { return reinterpret_cast<sc_simcontext_ext*>(m_collectable); }
-    sc_blood_bridge* blood_bridge() const
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
-        { return reinterpret_cast<sc_blood_bridge*>(m_runnable); }
+    sc_mt_scheduler* mt_sched() const
+#ifdef SC_ENABLE_MT_SCHED
+        { return reinterpret_cast<sc_mt_scheduler*>(m_runnable); }
 #else
         { return nullptr; }
 #endif
@@ -731,7 +731,7 @@ sc_simcontext::get_error()
 }
 
 // add_delta_event and add_timed_event are defined out-of-line in
-// sc_simcontext.cpp so the Blood scheduler toggle remains private to libsystemc.
+// sc_simcontext.cpp so the MT scheduler toggle remains private to libsystemc.
 
 // ----------------------------------------------------------------------------
 

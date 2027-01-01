@@ -111,7 +111,7 @@ class sc_method_process : public sc_process_b {
     friend class sc_process_handle;
     friend class sc_simcontext;
     friend class sc_runnable;
-    friend class sc_blood_bridge;
+    friend class sc_mt_scheduler;
 
     friend SC_API void next_trigger( sc_simcontext* );
     friend SC_API void next_trigger( const sc_event&,

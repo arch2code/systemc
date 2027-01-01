@@ -227,12 +227,12 @@ private:
 //  FOR INTERNAL USE ONLY!
 // ----------------------------------------------------------------------------
 
-class sc_blood_bridge;
+class sc_mt_scheduler;
 
 class sc_prim_channel_registry
 {
     friend class sc_simcontext;
-    friend class sc_blood_bridge;
+    friend class sc_mt_scheduler;
 
 public:
 

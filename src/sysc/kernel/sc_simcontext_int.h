@@ -35,8 +35,8 @@
 #include "sysc/kernel/sc_simcontext.h"
 #include "sysc/kernel/sc_runnable.h"
 #include "sysc/kernel/sc_runnable_int.h"
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
-#include "sysc/kernel/sc_blood_bridge.h"
+#ifdef SC_ENABLE_MT_SCHED
+#include "sysc/kernel/sc_mt_scheduler.h"
 #endif
 
 // DEBUGGING MACROS:
@@ -108,8 +108,8 @@ inline
 void
 sc_simcontext::execute_method_next( sc_method_handle method_h )
 {
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
-    if ( blood_bridge() ) { blood_bridge()->execute_method_next( method_h ); return; }
+#ifdef SC_ENABLE_MT_SCHED
+    if ( mt_sched() ) { mt_sched()->execute_method_next( method_h ); return; }
 #endif
     m_runnable->execute_method_next( method_h );
 }
@@ -118,8 +118,8 @@ inline
 void
 sc_simcontext::execute_thread_next( sc_thread_handle thread_h )
 {
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
-    if ( blood_bridge() ) { blood_bridge()->execute_thread_next( thread_h ); return; }
+#ifdef SC_ENABLE_MT_SCHED
+    if ( mt_sched() ) { mt_sched()->execute_thread_next( thread_h ); return; }
 #endif
     m_runnable->execute_thread_next( thread_h );
 }
@@ -231,8 +231,8 @@ inline
 void
 sc_simcontext::push_runnable_method( sc_method_handle method_h )
 {
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
-    if ( blood_bridge() ) { blood_bridge()->push_method( method_h, false ); return; }
+#ifdef SC_ENABLE_MT_SCHED
+    if ( mt_sched() ) { mt_sched()->push_method( method_h, false ); return; }
 #endif
     m_runnable->push_back_method( method_h );
 }
@@ -241,8 +241,8 @@ inline
 void
 sc_simcontext::push_runnable_method_front( sc_method_handle method_h )
 {
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
-    if ( blood_bridge() ) { blood_bridge()->push_method( method_h, true ); return; }
+#ifdef SC_ENABLE_MT_SCHED
+    if ( mt_sched() ) { mt_sched()->push_method( method_h, true ); return; }
 #endif
     m_runnable->push_front_method( method_h );
 }
@@ -251,8 +251,8 @@ inline
 void
 sc_simcontext::push_runnable_thread( sc_thread_handle thread_h )
 {
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
-    if ( blood_bridge() ) { blood_bridge()->push_thread( thread_h, false ); return; }
+#ifdef SC_ENABLE_MT_SCHED
+    if ( mt_sched() ) { mt_sched()->push_thread( thread_h, false ); return; }
 #endif
     m_runnable->push_back_thread( thread_h );
 }
@@ -261,8 +261,8 @@ inline
 void
 sc_simcontext::push_runnable_thread_front( sc_thread_handle thread_h )
 {
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
-    if ( blood_bridge() ) { blood_bridge()->push_thread( thread_h, true ); return; }
+#ifdef SC_ENABLE_MT_SCHED
+    if ( mt_sched() ) { mt_sched()->push_thread( thread_h, true ); return; }
 #endif
     m_runnable->push_front_thread( thread_h );
 }
@@ -272,9 +272,9 @@ inline
 sc_method_handle
 sc_simcontext::pop_runnable_method()
 {
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
-    sc_method_handle method_h = blood_bridge() ? blood_bridge()->pop_method()
-                                               : m_runnable->pop_method();
+#ifdef SC_ENABLE_MT_SCHED
+    sc_method_handle method_h = mt_sched() ? mt_sched()->pop_method()
+                                           : m_runnable->pop_method();
 #else
     sc_method_handle method_h = m_runnable->pop_method();
 #endif
@@ -290,9 +290,9 @@ inline
 sc_thread_handle
 sc_simcontext::pop_runnable_thread()
 {
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
-    sc_thread_handle thread_h = blood_bridge() ? blood_bridge()->pop_thread()
-                                               : m_runnable->pop_thread();
+#ifdef SC_ENABLE_MT_SCHED
+    sc_thread_handle thread_h = mt_sched() ? mt_sched()->pop_thread()
+                                           : m_runnable->pop_thread();
 #else
     sc_thread_handle thread_h = m_runnable->pop_thread();
 #endif
@@ -308,8 +308,8 @@ inline
 void
 sc_simcontext::remove_runnable_method( sc_method_handle method_h )
 {
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
-    if ( blood_bridge() ) { blood_bridge()->remove_method( method_h ); return; }
+#ifdef SC_ENABLE_MT_SCHED
+    if ( mt_sched() ) { mt_sched()->remove_method( method_h ); return; }
 #endif
     m_runnable->remove_method( method_h );
 }
@@ -318,8 +318,8 @@ inline
 void
 sc_simcontext::remove_runnable_thread( sc_thread_handle thread_h )
 {
-#ifdef SC_ENABLE_BLOOD_SCHEDULER
-    if ( blood_bridge() ) { blood_bridge()->remove_thread( thread_h ); return; }
+#ifdef SC_ENABLE_MT_SCHED
+    if ( mt_sched() ) { mt_sched()->remove_thread( thread_h ); return; }
 #endif
     m_runnable->remove_thread( thread_h );
 }
