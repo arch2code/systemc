@@ -29,7 +29,39 @@
     .globl qt_blocki
     .globl _qt_align
     .globl qt_align
+    .globl _qt_switch_direct
+    .globl qt_switch_direct
 
+/* Direct coroutine switch: qt_switch_direct(qt_t** old_sp_p (%rdi), qt_t* new_sp (%rsi))
+ * Preserves exact qt_block/qt_args frame layout while eliminating the indirect
+ * call *yieldhelp + ret + 4 caller-saved pushes on every SystemC thread switch. */
+    .align 16
+_qt_switch_direct:
+qt_switch_direct:
+    pushq %rbp
+    subq  $8, %rsp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    pushq %rbx
+    subq  $32, %rsp
+    movq  %rsp, (%rdi)
+    movq  %rsi, %rsp
+    popq  %rsi
+    popq  %rdi
+    popq  %rdx
+    popq  %rcx
+    popq  %rbx
+    popq  %r15
+    popq  %r14
+    popq  %r13
+    popq  %r12
+    addq  $8, %rsp
+    popq  %rbp
+    ret
+
+    .align 16
 _qt_abort:
 qt_abort:
 _qt_block:

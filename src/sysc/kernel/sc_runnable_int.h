@@ -182,6 +182,12 @@ inline bool sc_runnable::is_empty() const
 	   m_threads_pop == SC_NO_THREADS;
 }
 
+inline bool sc_runnable::has_methods() const
+{
+    return m_methods_pop != SC_NO_METHODS ||
+           m_methods_push_head->next_runnable() != SC_NO_METHODS;
+}
+
 
 //------------------------------------------------------------------------------
 //"sc_runnable::is_initialized"

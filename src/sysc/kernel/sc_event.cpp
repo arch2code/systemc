@@ -83,11 +83,23 @@ sc_event::cancel()
 }
 
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, cold))
+#endif
+static void sc_warn_stage_forbidden( sc_stage stage, const char* kind, const char* ev_name )
+{
+    std::stringstream msg;
+    msg << "sc_stage = " << stage
+        << ":\n\t " << kind << " notification of `"
+        << ev_name << "' ignored";
+    SC_REPORT_WARNING( SC_ID_STAGE_CALLBACK_FORBIDDEN_, msg.str().c_str() );
+}
+
 void
 sc_event::notify()
 {
     // immediate notification
-    if( !m_simc->evaluation_phase() )
+    if( SC_UNLIKELY_( !m_simc->evaluation_phase() ) )
         // coming from
         //  * elaboration
         //  * sc_prim_channel::update
@@ -96,7 +108,28 @@ sc_event::notify()
         SC_REPORT_ERROR( SC_ID_IMMEDIATE_NOTIFICATION_, "" );
         return;
     }
-    cancel();
+    if( SC_UNLIKELY_( m_notify_type != NONE ) ) {
+        cancel();
+    }
+    // Fast single-dynamic-thread-waiter path (common channel handshake case)
+    if( SC_LIKELY_( m_methods_static.empty() &&
+                    m_methods_dynamic.empty() &&
+                    m_threads_static.empty() &&
+                    m_threads_dynamic.size() == 1 ) ) {
+        sc_thread_handle thread_h = m_threads_dynamic[0];
+        if( SC_LIKELY_( thread_h->m_state == sc_process_b::ps_normal &&
+                        thread_h->m_trigger_type == sc_process_b::EVENT &&
+                        !thread_h->is_runnable() &&
+                        m_simc->get_curr_proc_info()->process_handle != static_cast<sc_process_b*>(thread_h) ) ) {
+            m_trigger_stamp = m_simc->change_stamp();
+            thread_h->m_timed_out = false;
+            thread_h->m_event_p = 0;
+            thread_h->m_trigger_type = sc_process_b::STATIC;
+            m_threads_dynamic.clear();
+            m_simc->push_runnable_thread( thread_h );
+            return;
+        }
+    }
     trigger();
 }
 
@@ -109,15 +142,10 @@ sc_event::notify( const sc_time& t )
     if( t == SC_ZERO_TIME ) {
         if( SC_UNLIKELY_( m_simc->get_stage() ) )
         {
-            std::stringstream msg;
-            msg << "sc_stage = " << m_simc->get_stage()
-                << ":\n\t delta notification of `"
-                << name() << "' ignored";
-            SC_REPORT_WARNING( SC_ID_STAGE_CALLBACK_FORBIDDEN_
-                             , msg.str().c_str() );
+            sc_warn_stage_forbidden( m_simc->get_stage(), "delta", name() );
             return;
         }
-        if( m_notify_type == TIMED ) {
+        if( SC_UNLIKELY_( m_notify_type == TIMED ) ) {
             // remove this event from the timed events set
             sc_assert( m_timed != 0 );
             m_timed->m_event = 0;
@@ -130,12 +158,7 @@ sc_event::notify( const sc_time& t )
     }
     if( SC_UNLIKELY_( m_simc->get_stage() ) )
     {
-        std::stringstream msg;
-        msg << "sc_stage = " << m_simc->get_stage()
-            << ":\n\t timed notification of `"
-            << name() << "' ignored";
-        SC_REPORT_WARNING( SC_ID_STAGE_CALLBACK_FORBIDDEN_
-                         , msg.str().c_str() );
+        sc_warn_stage_forbidden( m_simc->get_stage(), "timed", name() );
         return;
     }
     if( m_notify_type == TIMED ) {
@@ -382,6 +405,26 @@ sc_event::trigger()
     m_notify_type = NONE;
     m_delta_event_index = -1;
     m_timed = 0;
+
+    // Fast single-dynamic-thread-waiter path (common channel / wait(t) case)
+    if( SC_LIKELY_( m_methods_static.empty() &&
+                    m_methods_dynamic.empty() &&
+                    m_threads_static.empty() &&
+                    m_threads_dynamic.size() == 1 ) ) {
+        sc_thread_handle thread_h = m_threads_dynamic[0];
+        if( SC_LIKELY_( thread_h->m_state == sc_process_b::ps_normal &&
+                        ( thread_h->m_trigger_type == sc_process_b::EVENT ||
+                          thread_h->m_trigger_type == sc_process_b::TIMEOUT ) &&
+                        !thread_h->is_runnable() &&
+                        m_simc->get_curr_proc_info()->process_handle != static_cast<sc_process_b*>(thread_h) ) ) {
+            thread_h->m_timed_out = false;
+            thread_h->m_event_p = 0;
+            thread_h->m_trigger_type = sc_process_b::STATIC;
+            m_threads_dynamic.clear();
+            m_simc->push_runnable_thread( thread_h );
+            return;
+        }
+    }
 
     int       last_i; // index of last element in vector now accessing.
     int       size;   // size of vector now accessing.

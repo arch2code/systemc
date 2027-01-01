@@ -73,6 +73,7 @@ private: // interface completely internal
 
     void update_done()         const;
     void before_timestep()     const;
+    bool has_update_callbacks() const { return !m_cb_update_vec.empty(); }
 
     void pre_suspend()         const;
     void post_suspend()        const;

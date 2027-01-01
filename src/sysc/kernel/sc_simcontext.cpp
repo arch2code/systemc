@@ -494,12 +494,27 @@ sc_simcontext::active_object()
 // | Arguments:
 // |     once = true if only one delta cycle is to be performed.
 // +----------------------------------------------------------------------------
+// File-scope state for in-coroutine 1T wave toggling and delta chaining
+// (keeps sc_simcontext ABI / sizeof unchanged).
+static sc_simcontext* g_crunch_chain_simc  = nullptr;
+static bool           g_crunch_can_chain_deltas = false;
+static bool           g_crunch_chained_ready = false;
+
 inline void
 sc_simcontext::crunch( bool once )
 {
 #ifdef DEBUG_SYSTEMC
     int num_deltas = 0;  // number of delta cycles
 #endif
+
+    const bool allow_delta_chain = !once
+#if SC_SIMCONTEXT_TRACING_
+        && !m_something_to_trace
+#endif
+#ifdef DEBUG_SYSTEMC
+        && false
+#endif
+        && !m_stage_cb_registry->has_update_callbacks();
 
     while ( true )
     {
@@ -535,7 +550,20 @@ sc_simcontext::crunch( bool once )
 
 	    if( thread_h != 0 ) {
 	        empty_eval_phase = false;
+		g_crunch_chain_simc       = this;
+		g_crunch_can_chain_deltas = allow_delta_chain;
+		g_crunch_chained_ready    = false;
 		m_cor_pkg->yield( thread_h->m_cor_p );
+		g_crunch_chain_simc       = nullptr;
+		g_crunch_can_chain_deltas = false;
+		if ( SC_UNLIKELY_( g_crunch_chained_ready ) ) {
+		    g_crunch_chained_ready = false;
+		    if( m_error ) goto out;
+		    if( m_forced_stop ) goto out;
+		    if( m_runnable->is_empty() || m_paused ) goto out;
+		    empty_eval_phase = true;
+		    continue;
+		}
 	    }
 	    if( m_error ) {
 		goto out;
@@ -1256,21 +1284,65 @@ sc_simcontext::create_thread_process(
 sc_cor*
 sc_simcontext::next_cor()
 {
-    if( m_error ) {
+    if( SC_UNLIKELY_( m_error != 0 ) ) {
 	return m_cor;
     }
 
     sc_thread_handle thread_h = pop_runnable_thread();
     while( thread_h != 0 ) {
-	if ( thread_h->m_cor_p != NULL ) break;
+	if ( SC_LIKELY_( thread_h->m_cor_p != NULL ) ) return thread_h->m_cor_p;
 	thread_h = pop_runnable_thread();
     }
 
-    if( thread_h != 0 ) {
-	return thread_h->m_cor_p;
-    } else {
-	return m_cor;
+    // Fast path inside crunch(): toggle newly woken threads (immediate notify)
+    // and chain delta cycles directly between coroutines without bouncing
+    // through m_cor when no SC_METHODs, prim-channel updates, or special
+    // conditions are pending.
+    if( SC_LIKELY_( g_crunch_chain_simc == this && !m_forced_stop ) ) {
+	if( SC_LIKELY_( !m_runnable->has_methods() ) ) {
+	    m_runnable->toggle_threads();
+	    thread_h = pop_runnable_thread();
+	    while( thread_h != 0 ) {
+		if ( SC_LIKELY_( thread_h->m_cor_p != NULL ) ) return thread_h->m_cor_p;
+		thread_h = pop_runnable_thread();
+	    }
+
+	    while( SC_LIKELY_( g_crunch_can_chain_deltas &&
+			       !m_paused &&
+			       m_collectable->empty() &&
+			       !m_prim_channel_registry->pending_updates() &&
+			       !m_delta_events.empty() ) ) {
+		m_change_stamp++;
+		m_execution_phase = phase_notify;
+		int size = m_delta_events.size();
+		sc_event** l_events = &m_delta_events[0];
+		int i = size - 1;
+		do {
+		    l_events[i]->trigger();
+		} while( --i >= 0 );
+		m_delta_events.clear();
+		m_delta_count++;
+		m_execution_phase = phase_evaluate;
+
+		if( SC_UNLIKELY_( m_runnable->has_methods() ) ) {
+		    g_crunch_chained_ready = true;
+		    return m_cor;
+		}
+		m_runnable->toggle_threads();
+		thread_h = pop_runnable_thread();
+		while( thread_h != 0 ) {
+		    if ( SC_LIKELY_( thread_h->m_cor_p != NULL ) ) return thread_h->m_cor_p;
+		    thread_h = pop_runnable_thread();
+		}
+		if( m_runnable->is_empty() && m_delta_events.empty() ) {
+		    g_crunch_chained_ready = true;
+		    return m_cor;
+		}
+	    }
+	}
     }
+
+    return m_cor;
 }
 
 void

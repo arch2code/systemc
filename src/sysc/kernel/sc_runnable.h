@@ -76,6 +76,7 @@ class SC_API sc_runnable
 
     inline bool is_initialized() const;
     inline bool is_empty() const;
+    inline bool has_methods() const;
 
     inline sc_method_handle pop_method();
     inline sc_thread_handle pop_thread();
