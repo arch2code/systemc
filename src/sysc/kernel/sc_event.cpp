@@ -118,7 +118,7 @@ void
 sc_event::notify()
 {
     // immediate notification
-    if( !m_simc->evaluation_phase() )
+    if( SC_UNLIKELY_( !m_simc->evaluation_phase() ) )
         // coming from
         //  * elaboration
         //  * sc_prim_channel::update
@@ -127,16 +127,49 @@ sc_event::notify()
         SC_REPORT_ERROR( SC_ID_IMMEDIATE_NOTIFICATION_, "" );
         return;
     }
-    cancel();
 #ifdef SC_ENABLE_MT_SCHED
-    if( SC_UNLIKELY_( g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
-        if( sc_mt_scheduler* b = m_simc->mt_sched() ) {
-            b->defer_immediate_notify( this, sc_tl_curr_proc_info.process_handle );
-            return;
+    if( SC_LIKELY_( !g_sc_mt_wave_active.load( std::memory_order_relaxed ) ) ) {
+        if( SC_UNLIKELY_( m_notify_type != NONE ) ) {
+            cancel();
         }
+        m_trigger_stamp = m_simc->change_stamp();
+        // Fast 1T single-dynamic-thread-waiter path (99%+ of channel handshakes):
+        // skips cancel(), skips multi-vector scan, pushes straight into cor next_wave.
+        if( SC_LIKELY_( m_methods_static.empty() &&
+                        m_methods_dynamic.empty() &&
+                        m_threads_static.empty() &&
+                        m_threads_dynamic.size() == 1 ) ) {
+            sc_thread_handle thread_h = m_threads_dynamic[0];
+            if( SC_LIKELY_( thread_h->m_state == sc_process_b::ps_normal &&
+                            thread_h->m_trigger_type == sc_process_b::EVENT &&
+                            !thread_h->is_runnable() &&
+                            sc_tl_curr_proc_info.process_handle != static_cast<sc_process_b*>(thread_h) ) ) {
+                thread_h->m_timed_out = false;
+                thread_h->m_event_p = 0;
+                thread_h->m_trigger_type = sc_process_b::STATIC;
+                m_threads_dynamic.clear();
+                sc_mt_scheduler* sched = m_simc->mt_sched();
+                if( SC_LIKELY_( sched != nullptr && sched->num_threads() <= 1u &&
+                                sc_simcontext::sched_cor_batch_push_next_wave( thread_h ) ) ) {
+                    return;
+                }
+                m_simc->push_runnable_thread( thread_h );
+                return;
+            }
+        }
+        trigger_waiters();
+        return;
     }
-#endif
+    cancel();
+    if( sc_mt_scheduler* b = m_simc->mt_sched() ) {
+        b->defer_immediate_notify( this, sc_tl_curr_proc_info.process_handle );
+        return;
+    }
     trigger();
+#else
+    cancel();
+    trigger();
+#endif
 }
 
 #if defined(__GNUC__) || defined(__clang__)
